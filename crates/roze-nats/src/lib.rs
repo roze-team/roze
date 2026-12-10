@@ -242,6 +242,11 @@ pub struct NatsJetStream {
 
 impl NatsJetStream {
     pub async fn connect(config: NatsConfig) -> anyhow::Result<Self> {
+        // Keep NATS's ring provider available when other clients enable AWS-LC
+        // in the same build. An application-installed provider takes precedence.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let client = async_nats::connect(config.servers_csv()).await?;
         let jetstream = async_nats::jetstream::new(client);
         let broker = Self {

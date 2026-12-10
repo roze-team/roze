@@ -117,7 +117,7 @@ pub fn issue_token(claims: &Claims, config: &JwtConfig) -> anyhow::Result<String
     Ok(encode(
         &header,
         &claims,
-        &EncodingKey::from_secret(key.secret.as_bytes()),
+        &EncodingKey::from_secret(key.secret.as_bytes())?,
     )?)
 }
 
@@ -138,12 +138,8 @@ pub fn verify_token_typed(token: &str, config: &JwtConfig) -> Result<Claims, Aut
     validation.leeway = config.jwt_clock_skew_secs;
     validation.set_issuer(&[config.jwt_issuer.as_str()]);
     validation.set_audience(&[config.jwt_audience.as_str()]);
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(key.secret.as_bytes()),
-        &validation,
-    )
-    .map_err(map_jwt_error)?;
+    let key = DecodingKey::from_secret(key.secret.as_bytes()).map_err(|_| AuthError::UnknownKey)?;
+    let token_data = decode::<Claims>(token, &key, &validation).map_err(map_jwt_error)?;
     if config.revoked_token_ids.contains(&token_data.claims.jti) {
         return Err(AuthError::Revoked);
     }
@@ -384,6 +380,14 @@ mod tests {
         assert_eq!(decoded.iss, "roze");
         assert_eq!(decoded.aud, "roze-api");
         assert!(decoded.exp > decoded.iat);
+
+        let mut empty_key = config;
+        empty_key.jwt_keys[0].secret.clear();
+        assert!(issue_token(&claims, &empty_key).is_err());
+        assert_eq!(
+            verify_token_typed(&token, &empty_key),
+            Err(AuthError::UnknownKey)
+        );
     }
 
     #[test]

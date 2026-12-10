@@ -140,6 +140,7 @@ pub fn build_tracer_provider(config: &ServiceConfig) -> anyhow::Result<Option<Sd
     let service_name = service_name(config, telemetry);
     let exporter = build_span_exporter(telemetry, endpoint)?;
     let provider = SdkTracerProvider::builder()
+        .with_id_generator(roze_trace::RequestTraceIdGenerator::default())
         .with_batch_exporter(exporter)
         .with_resource(
             Resource::builder()

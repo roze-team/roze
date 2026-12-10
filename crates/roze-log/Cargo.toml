@@ -8,13 +8,13 @@ version.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 flate2.workspace = true
-opentelemetry = "0.31"
+opentelemetry = "0.33.1"
 roze-config = { path = "../roze-config" }
 roze-metrics = { path = "../roze-metrics" }
 roze-opentelemetry = { path = "../roze-opentelemetry" }
 tracing.workspace = true
 tracing-appender.workspace = true
-tracing-opentelemetry = "0.32"
+tracing-opentelemetry = "0.34"
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

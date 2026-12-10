@@ -6,8 +6,14 @@ version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic", "http-proto", "reqwest-rustls"] }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "http-proto", "reqwest-rustls"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 roze-config = { path = "../roze-config" }
 roze-context = { path = "../roze-context" }
+roze-trace = { path = "../roze-trace" }
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost.workspace = true
+serde_json.workspace = true

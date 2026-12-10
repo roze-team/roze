@@ -9,10 +9,29 @@ use opentelemetry::{
     },
     Context,
 };
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, Sampler, SdkTracerProvider};
 
 pub const TRACEPARENT_HEADER: &str = "traceparent";
 pub const TRACESTATE_HEADER: &str = "tracestate";
+
+struct RequestTraceId(TraceId);
+
+/// Reuse the legacy correlation ID for Roze server roots when it is a valid trace ID.
+#[derive(Debug, Default)]
+pub struct RequestTraceIdGenerator {
+    random: RandomIdGenerator,
+}
+
+impl IdGenerator for RequestTraceIdGenerator {
+    fn new_trace_id(&self) -> TraceId {
+        Context::map_current(|context| context.get::<RequestTraceId>().map(|id| id.0))
+            .unwrap_or_else(|| self.random.new_trace_id())
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        self.random.new_span_id()
+    }
+}
 
 /// Parse one W3C traceparent from a transport that has already applied its trust policy.
 pub fn remote_parent(value: &str, tracestate: Option<&str>) -> Option<SpanContext> {
@@ -61,19 +80,21 @@ impl RequestSpan {
         let parent = parent.map_or_else(Context::new, |parent| {
             Context::new().with_remote_span_context(parent)
         });
-        let mut builder = SpanBuilder::from_name(name).with_kind(SpanKind::Server);
-        // Keep the W3C trace ID aligned with legacy UUID correlation IDs when possible.
-        if let Some(id) = hex_field(trace_id, 32)
-            .and_then(|id| TraceId::from_hex(id).ok())
-            .or_else(|| {
-                uuid::Uuid::parse_str(trace_id)
-                    .ok()
-                    .map(|id| TraceId::from(id.as_u128()))
-            })
-            .filter(|id| *id != TraceId::INVALID)
-        {
-            builder = builder.with_trace_id(id);
-        }
+        // Limit the ID override to synchronous span creation. A valid parent supplies its own ID.
+        let _root_id = if parent_span_id.is_none() {
+            hex_field(trace_id, 32)
+                .and_then(|id| TraceId::from_hex(id).ok())
+                .or_else(|| {
+                    uuid::Uuid::parse_str(trace_id)
+                        .ok()
+                        .map(|id| TraceId::from(id.as_u128()))
+                })
+                .filter(|id| *id != TraceId::INVALID)
+                .map(|id| Context::current_with_value(RequestTraceId(id)).attach())
+        } else {
+            None
+        };
+        let builder = SpanBuilder::from_name(name).with_kind(SpanKind::Server);
         let span = global::tracer("roze").build_with_context(builder.clone(), &parent);
         let id = span.span_context();
         let (context, span_context) =
@@ -84,6 +105,7 @@ impl RequestSpan {
                 let tracer = LOCAL
                     .get_or_init(|| {
                         SdkTracerProvider::builder()
+                            .with_id_generator(RequestTraceIdGenerator::default())
                             .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
                             .build()
                     })

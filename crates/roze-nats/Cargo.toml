@@ -7,7 +7,7 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-async-nats = { version = "0.50.0", default-features = false, features = [
+async-nats = { version = "0.53.0", default-features = false, features = [
     "server_2_10",
     "server_2_11",
     "server_2_12",
@@ -22,6 +22,7 @@ async-nats = { version = "0.50.0", default-features = false, features = [
     "nuid",
 ] }
 futures-util.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

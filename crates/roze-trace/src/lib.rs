@@ -1,6 +1,9 @@
 mod request;
 
-pub use request::{remote_parent, RequestSpan, SpanContext, TRACEPARENT_HEADER, TRACESTATE_HEADER};
+pub use request::{
+    remote_parent, RequestSpan, RequestTraceIdGenerator, SpanContext, TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+};
 
 use tracing::Span;
 

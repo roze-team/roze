@@ -140,6 +140,10 @@ nats:
     consumer_buffer: 256
 ```
 
+`servers` 中任一地址使用 `tls://` 时，NATS 客户端要求整个连接池使用 TLS，
+包括服务端发现的节点和重连目标。启用 TLS 的集群应统一配置节点证书、
+可信根和证书中的服务名。
+
 `Subscriber::subscribe(topic)` derives a stable durable name from the
 configured base durable and the fully-prefixed filter subject. Therefore one
 `NatsJetStream` instance can subscribe to several subjects without reusing an
