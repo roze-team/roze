@@ -85,7 +85,7 @@ rest:
 | `gunzip` | `false` | Decompresses gzip request bodies before size enforcement and extraction. |
 | `request_body_limit_bytes` | unset | Reads and enforces the actual, decompressed request-body size before extraction, including requests without `Content-Length`; oversized bodies return `413 request body too large`. The same value replaces the native extractor's 2 MiB default for JSON/Form/raw body extractors, while accepted bodies retain shared `Bytes` storage for custom extractors without a second payload allocation. |
 | `auth_public_routes` | fully prefixed health/readiness/startup/metrics and generated WebSocket upgrade routes | Routes that do not require a Bearer token when service-level `auth` is configured. Entries may be exact paths, method-qualified paths such as `GET /healthz`, or prefix patterns ending in `*`. |
-| `trust_forwarded_identity_headers` | `false` | Accept identity propagation headers from an upstream proxy. Enable only when direct clients cannot reach the service and the proxy replaces those headers after authentication. |
+| `trust_forwarded_identity_headers` | `false` | Accept identity and W3C trace context from an upstream proxy. Enable only when direct clients cannot reach the service and the proxy enforces trust for the forwarded headers. |
 
 `trace`, `stat`, and `prometheus` share the same request observation path today:
 `trace` creates spans/logs, and the same layer records HTTP metrics. `/metrics`
@@ -170,12 +170,12 @@ observation, and does not count the cancellation as a circuit-breaker failure.
 This prevents cancelled work from leaking concurrency capacity and causing a
 healthy operation to remain permanently shed.
 
-Protocol error conversion is also an observability boundary. Converting a
-`RozeError` to an HTTP response or gRPC status emits one structured event:
-client-side 4xx failures use `WARN`, server-side 5xx failures use `ERROR`, and
-both include the bounded status/code/kind plus request and trace IDs. REST
-request-context middleware scopes response conversion so these IDs also remain
-available while the error body is rendered. Tracing subscriber installation
+HTTP request middleware and generated gRPC adapters own their terminal events.
+Error conversion inside these boundaries supplies bounded status and error
+fields to the terminal observation. HTTP client rejections use `WARN` and
+server failures use `ERROR`. REST request-context middleware scopes response
+conversion so correlation IDs remain available while the error body is
+rendered. Tracing subscriber installation
 failures must fail configured service startup instead of silently disabling the
 expected log pipeline.
 

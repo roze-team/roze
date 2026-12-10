@@ -342,18 +342,13 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
         req_ty = proto_type_name(req_ty),
         resp_ty = proto_type_name(resp_ty)
     ));
-    out.push_str("        let request_ctx = roze_rpc::rpc::request_context(&request);\n");
     out.push_str(&format!(
-        "        roze_rpc::rpc::enforce_method_rate_limit(self.ctx.rate_limiter.as_ref(), self.ctx.config.name.as_str(), {handler:?}, &request, &request_ctx, Some(&self.ctx.config.governance)).await?;\n",
-        handler = handler,
-    ));
-    out.push_str(&format!(
-        "        let (request_ctx, method_guard) = roze_rpc::rpc::begin_method(self.ctx.config.name.clone(), {:?}, request_ctx, Some(&self.ctx.config.governance))?;\n",
+        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |request, request_ctx| async move {{\n",
         handler
     ));
     if !route.permissions.is_empty() {
         out.push_str(&format!(
-            "        if let Err(status) = roze_rpc::rpc::enforce_permissions(&request_ctx, &[{}]) {{\n            roze_rpc::rpc::finish_method(method_guard, \"permission_denied\");\n            return Err(status);\n        }}\n",
+            "        roze_rpc::rpc::enforce_permissions(&request_ctx, &[{}])?;\n",
             route
                 .permissions
                 .iter()
@@ -363,7 +358,7 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
         ));
     }
     if uses_idempotency {
-        out.push_str("        let idempotency_key = match request.metadata().get(\"idempotency-key\").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()) {\n            Some(value) => value.to_string(),\n            None => {\n                roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(400, roze_middleware::IDEMPOTENCY_MISSING_KEY, \"missing idempotency-key metadata\"), &request_ctx));\n            }\n        };\n");
+        out.push_str("        let idempotency_key = match request.metadata().get(\"idempotency-key\").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()) {\n            Some(value) => value.to_string(),\n            None => {\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(400, roze_middleware::IDEMPOTENCY_MISSING_KEY, \"missing idempotency-key metadata\"), &request_ctx));\n            }\n        };\n");
     }
     if request_uses_proto_fields(spec, req_ty) {
         out.push_str("        let req = request.into_inner();\n");
@@ -373,7 +368,6 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
         proto_to_app(spec, req_ty, "req")
     ));
     out.push_str("        if let Err(message) = roze_validation::validate_or_message_i18n(&req, request_ctx.locale().as_deref()) {\n");
-    out.push_str("            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n");
     out.push_str(
         "            return Err(roze_rpc::rpc::invalid_argument_status(message, &request_ctx));\n",
     );
@@ -381,38 +375,38 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
     out.push_str(&render_rpc_request_validation_checks(spec, req_ty));
     if uses_idempotency {
         out.push_str(&format!(
-            "        let idempotency_fingerprint = roze_middleware::idempotency_fingerprint(&req).map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n        match roze_middleware::begin_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint, roze_middleware::idempotency_now_millis()).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))? {{\n            roze_middleware::IdempotencyDecision::Execute => {{}}\n            roze_middleware::IdempotencyDecision::Replay(value) => {{\n                let resp = serde_json::from_value(value).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency replay response: {{err}}\")), &request_ctx))?;\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                return Ok(roze_rpc::rpc::response_with_context({}, &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::InFlight => {{\n                roze_rpc::rpc::finish_method(method_guard, \"already_exists\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_IN_FLIGHT, \"idempotency request is in progress\"), &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::Conflict => {{\n                roze_rpc::rpc::finish_method(method_guard, \"already_exists\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_KEY_REUSED, \"idempotency key was reused with a different request\"), &request_ctx));\n            }}\n        }}\n",
+            "        let idempotency_fingerprint = roze_middleware::idempotency_fingerprint(&req).map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n        match roze_middleware::begin_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint, roze_middleware::idempotency_now_millis()).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))? {{\n            roze_middleware::IdempotencyDecision::Execute => {{}}\n            roze_middleware::IdempotencyDecision::Replay(value) => {{\n                let resp = serde_json::from_value(value).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency replay response: {{err}}\")), &request_ctx))?;\n                return Ok(roze_rpc::rpc::response_with_context({}, &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::InFlight => {{\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_IN_FLIGHT, \"idempotency request is in progress\"), &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::Conflict => {{\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_KEY_REUSED, \"idempotency key was reused with a different request\"), &request_ctx));\n            }}\n        }}\n",
             app_to_proto(spec, resp_ty, "resp"),
             handler = handler
         ));
     }
     out.push_str(&format!(
-        "        tracing::info!(event = roze_log::events::APPLICATION_LOGIC_STARTED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {handler:?}, request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic started\");\n        let logic_started = std::time::Instant::now();\n        let result = crate::logic::{handler}({args}).await;\n        match &result {{\n            Ok(_) => tracing::info!(event = roze_log::events::APPLICATION_LOGIC_COMPLETED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic completed\"),\n            Err(error) => tracing::error!(event = roze_log::events::APPLICATION_LOGIC_FAILED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), code = error.code(), error_kind = error.kind(), request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic failed\"),\n        }}\n",
+        "        let result = crate::logic::{handler}({args}).await;\n",
         handler = handler,
         args = "self.ctx.clone(), request_ctx.clone(), req"
     ));
     out.push_str("        match result {\n");
     if uses_idempotency {
         out.push_str(&format!(
-            "            Ok(resp) => {{\n                let value = serde_json::to_value(&resp).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency response: {{err}}\")), &request_ctx))?;\n                roze_middleware::complete_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint, value).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
+            "            Ok(resp) => {{\n                let value = serde_json::to_value(&resp).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency response: {{err}}\")), &request_ctx))?;\n                roze_middleware::complete_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint, value).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
             app_to_proto(spec, resp_ty, "resp"),
             handler = handler
         ));
         out.push_str(&format!(
-            "            Err(mut err) => {{\n                roze_middleware::fail_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint).await;\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {handler:?}),\n                );\n                roze_rpc::rpc::finish_method(method_guard, err.kind());\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
+            "            Err(mut err) => {{\n                roze_middleware::fail_idempotency(self.ctx.idempotency.as_ref(), {handler:?}, &idempotency_key, &idempotency_fingerprint).await;\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {handler:?}),\n                );\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
             handler = handler
         ));
     } else {
         out.push_str(&format!(
-            "            Ok(resp) => {{\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
+            "            Ok(resp) => {{\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
             app_to_proto(spec, resp_ty, "resp")
         ));
         out.push_str(&format!(
-            "            Err(mut err) => {{\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {handler:?}),\n                );\n                roze_rpc::rpc::finish_method(method_guard, err.kind());\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
+            "            Err(mut err) => {{\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {handler:?}),\n                );\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
             handler = handler
         ));
     }
-    out.push_str("    }\n");
+    out.push_str("        }).await\n    }\n");
     out
 }
 
@@ -429,18 +423,13 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
         req_ty = proto_type_name(req_ty),
         resp_ty = proto_type_name(resp_ty)
     ));
-    out.push_str("        let request_ctx = roze_rpc::rpc::request_context(&request);\n");
     out.push_str(&format!(
-        "        roze_rpc::rpc::enforce_method_rate_limit(self.ctx.rate_limiter.as_ref(), self.ctx.config.name.as_str(), {method:?}, &request, &request_ctx, Some(&self.ctx.config.governance)).await?;\n",
-        method = method.name,
-    ));
-    out.push_str(&format!(
-        "        let (request_ctx, method_guard) = roze_rpc::rpc::begin_method(self.ctx.config.name.clone(), {:?}, request_ctx, Some(&self.ctx.config.governance))?;\n",
+        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |request, request_ctx| async move {{\n",
         method.name
     ));
     if !method.permissions.is_empty() {
         out.push_str(&format!(
-            "        if let Err(status) = roze_rpc::rpc::enforce_permissions(&request_ctx, &[{}]) {{\n            roze_rpc::rpc::finish_method(method_guard, \"permission_denied\");\n            return Err(status);\n        }}\n",
+            "        roze_rpc::rpc::enforce_permissions(&request_ctx, &[{}])?;\n",
             method
                 .permissions
                 .iter()
@@ -450,7 +439,7 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
         ));
     }
     if uses_idempotency {
-        out.push_str("        let idempotency_key = match request.metadata().get(\"idempotency-key\").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()) {\n            Some(value) => value.to_string(),\n            None => {\n                roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(400, roze_middleware::IDEMPOTENCY_MISSING_KEY, \"missing idempotency-key metadata\"), &request_ctx));\n            }\n        };\n");
+        out.push_str("        let idempotency_key = match request.metadata().get(\"idempotency-key\").and_then(|value| value.to_str().ok()).filter(|value| !value.trim().is_empty()) {\n            Some(value) => value.to_string(),\n            None => {\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(400, roze_middleware::IDEMPOTENCY_MISSING_KEY, \"missing idempotency-key metadata\"), &request_ctx));\n            }\n        };\n");
     }
     if request_uses_proto_fields(spec, req_ty) {
         out.push_str("        let req = request.into_inner();\n");
@@ -460,7 +449,6 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
         proto_to_app(spec, req_ty, "req")
     ));
     out.push_str("        if let Err(message) = roze_validation::validate_or_message_i18n(&req, request_ctx.locale().as_deref()) {\n");
-    out.push_str("            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n");
     out.push_str(
         "            return Err(roze_rpc::rpc::invalid_argument_status(message, &request_ctx));\n",
     );
@@ -468,38 +456,36 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
     out.push_str(&render_rpc_request_validation_checks(spec, req_ty));
     if uses_idempotency {
         out.push_str(&format!(
-            "        let idempotency_fingerprint = roze_middleware::idempotency_fingerprint(&req).map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n        match roze_middleware::begin_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint, roze_middleware::idempotency_now_millis()).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))? {{\n            roze_middleware::IdempotencyDecision::Execute => {{}}\n            roze_middleware::IdempotencyDecision::Replay(value) => {{\n                let resp = serde_json::from_value(value).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency replay response: {{err}}\")), &request_ctx))?;\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                return Ok(roze_rpc::rpc::response_with_context({}, &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::InFlight => {{\n                roze_rpc::rpc::finish_method(method_guard, \"already_exists\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_IN_FLIGHT, \"idempotency request is in progress\"), &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::Conflict => {{\n                roze_rpc::rpc::finish_method(method_guard, \"already_exists\");\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_KEY_REUSED, \"idempotency key was reused with a different request\"), &request_ctx));\n            }}\n        }}\n",
+            "        let idempotency_fingerprint = roze_middleware::idempotency_fingerprint(&req).map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n        match roze_middleware::begin_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint, roze_middleware::idempotency_now_millis()).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))? {{\n            roze_middleware::IdempotencyDecision::Execute => {{}}\n            roze_middleware::IdempotencyDecision::Replay(value) => {{\n                let resp = serde_json::from_value(value).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency replay response: {{err}}\")), &request_ctx))?;\n                return Ok(roze_rpc::rpc::response_with_context({}, &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::InFlight => {{\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_IN_FLIGHT, \"idempotency request is in progress\"), &request_ctx));\n            }}\n            roze_middleware::IdempotencyDecision::Conflict => {{\n                return Err(roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(409, roze_middleware::IDEMPOTENCY_KEY_REUSED, \"idempotency key was reused with a different request\"), &request_ctx));\n            }}\n        }}\n",
             app_to_proto(spec, resp_ty, "resp"),
             method = method.name
         ));
     }
     out.push_str(&format!(
-        "        tracing::info!(event = roze_log::events::APPLICATION_LOGIC_STARTED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {method:?}, request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic started\");\n        let logic_started = std::time::Instant::now();\n        let result = crate::logic::{method_name}(self.ctx.clone(), request_ctx.clone(), req).await;\n        match &result {{\n            Ok(_) => tracing::info!(event = roze_log::events::APPLICATION_LOGIC_COMPLETED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {method:?}, elapsed_ms = logic_started.elapsed().as_millis(), request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic completed\"),\n            Err(error) => tracing::error!(event = roze_log::events::APPLICATION_LOGIC_FAILED, protocol = \"rpc\", service = %self.ctx.config.name, operation = {method:?}, elapsed_ms = logic_started.elapsed().as_millis(), code = error.code(), error_kind = error.kind(), request_id = %request_ctx.request_id(), trace_id = %request_ctx.trace_id(), \"RPC application logic failed\"),\n        }}\n",
-        method_name = method_name,
-        method = method.name
+        "        let result = crate::logic::{method_name}(self.ctx.clone(), request_ctx.clone(), req).await;\n",
     ));
     out.push_str("        match result {\n");
     if uses_idempotency {
         out.push_str(&format!(
-            "            Ok(resp) => {{\n                let value = serde_json::to_value(&resp).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency response: {{err}}\")), &request_ctx))?;\n                roze_middleware::complete_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint, value).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
+            "            Ok(resp) => {{\n                let value = serde_json::to_value(&resp).map_err(|err| roze_rpc::rpc::status_from_error(roze_middleware::idempotency_error(500, roze_middleware::IDEMPOTENCY_REPLAY_INVALID, &format!(\"invalid idempotency response: {{err}}\")), &request_ctx))?;\n                roze_middleware::complete_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint, value).await.map_err(|err| roze_rpc::rpc::status_from_error(err, &request_ctx))?;\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
             app_to_proto(spec, resp_ty, "resp"),
             method = method.name
         ));
         out.push_str(&format!(
-            "            Err(mut err) => {{\n                roze_middleware::fail_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint).await;\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {method:?}),\n                );\n                roze_rpc::rpc::finish_method(method_guard, err.kind());\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
+            "            Err(mut err) => {{\n                roze_middleware::fail_idempotency(self.ctx.idempotency.as_ref(), {method:?}, &idempotency_key, &idempotency_fingerprint).await;\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {method:?}),\n                );\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
             method = method.name
         ));
     } else {
         out.push_str(&format!(
-            "            Ok(resp) => {{\n                roze_rpc::rpc::finish_method(method_guard, \"ok\");\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
+            "            Ok(resp) => {{\n                Ok(roze_rpc::rpc::response_with_context({}, &request_ctx))\n            }}\n",
             app_to_proto(spec, resp_ty, "resp")
         ));
         out.push_str(&format!(
-            "            Err(mut err) => {{\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {method:?}),\n                );\n                roze_rpc::rpc::finish_method(method_guard, err.kind());\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
+            "            Err(mut err) => {{\n                err = roze_rpc::rpc::apply_fallback(\n                    self.ctx.config.name.as_str(),\n                    err,\n                    roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), {method:?}),\n                );\n                Err(roze_rpc::rpc::status_from_error(err, &request_ctx))\n            }}\n        }}\n",
             method = method.name
         ));
     }
-    out.push_str("    }\n");
+    out.push_str("        }).await\n    }\n");
     out
 }
 
@@ -812,7 +798,7 @@ fn custom_validation_checks(field: &Field, fields: &[Field], expr: &str) -> Stri
             .join(", ");
         let allowed_message = values.join(", ");
         out.push_str(&format!(
-            "        {{\n            let value = {expr}.to_string();\n            if ![{allowed}].contains(&value.as_str()) {{\n                roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n                return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must be one of: {{}}\", {allowed_message:?}), &request_ctx));\n            }}\n        }}\n"
+            "        {{\n            let value = {expr}.to_string();\n            if ![{allowed}].contains(&value.as_str()) {{\n                return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must be one of: {{}}\", {allowed_message:?}), &request_ctx));\n            }}\n        }}\n"
         ));
     }
 
@@ -835,52 +821,52 @@ fn custom_validation_checks(field: &Field, fields: &[Field], expr: &str) -> Stri
 
     if let Some(prefix) = rule_value(rules, "startswith") {
         out.push_str(&format!(
-            "        if !{expr}.starts_with({prefix:?}) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must start with {{}}\", {prefix:?}), &request_ctx));\n        }}\n"
+            "        if !{expr}.starts_with({prefix:?}) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must start with {{}}\", {prefix:?}), &request_ctx));\n        }}\n"
         ));
     }
     if let Some(suffix) = rule_value(rules, "endswith") {
         out.push_str(&format!(
-            "        if !{expr}.ends_with({suffix:?}) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must end with {{}}\", {suffix:?}), &request_ctx));\n        }}\n"
+            "        if !{expr}.ends_with({suffix:?}) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must end with {{}}\", {suffix:?}), &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "alpha") {
         out.push_str(&format!(
-            "        if !{expr}.chars().all(|ch| ch.is_alphabetic()) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters only\", &request_ctx));\n        }}\n"
+            "        if !{expr}.chars().all(|ch| ch.is_alphabetic()) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters only\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "alphanum") {
         out.push_str(&format!(
-            "        if !{expr}.chars().all(|ch| ch.is_alphanumeric()) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters and numbers only\", &request_ctx));\n        }}\n"
+            "        if !{expr}.chars().all(|ch| ch.is_alphanumeric()) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters and numbers only\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "ascii") {
         out.push_str(&format!(
-            "        if !{expr}.is_ascii() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain ASCII characters only\", &request_ctx));\n        }}\n"
+            "        if !{expr}.is_ascii() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain ASCII characters only\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "code") {
         out.push_str(&format!(
-            "        if {expr}.is_empty() || !{expr}.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be a valid code\", &request_ctx));\n        }}\n"
+            "        if {expr}.is_empty() || !{expr}.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be a valid code\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "json") {
         out.push_str(&format!(
-            "        if serde_json::from_str::<serde_json::Value>(&{expr}).is_err() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain valid JSON\", &request_ctx));\n        }}\n"
+            "        if serde_json::from_str::<serde_json::Value>(&{expr}).is_err() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain valid JSON\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "numeric") {
         out.push_str(&format!(
-            "        if {expr}.parse::<f64>().is_err() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be numeric\", &request_ctx));\n        }}\n"
+            "        if {expr}.parse::<f64>().is_err() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be numeric\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "lowercase") {
         out.push_str(&format!(
-            "        if {expr}.chars().any(|ch| ch.is_uppercase()) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be lowercase\", &request_ctx));\n        }}\n"
+            "        if {expr}.chars().any(|ch| ch.is_uppercase()) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be lowercase\", &request_ctx));\n        }}\n"
         ));
     }
     if has_rule(rules, "uppercase") {
         out.push_str(&format!(
-            "        if {expr}.chars().any(|ch| ch.is_lowercase()) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be uppercase\", &request_ctx));\n        }}\n"
+            "        if {expr}.chars().any(|ch| ch.is_lowercase()) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be uppercase\", &request_ctx));\n        }}\n"
         ));
     }
 
@@ -961,7 +947,7 @@ fn dive_element_body(rules: &str, var: &str, ty: &str, field_label: &str, indent
             .join(", ");
         let allowed_message = values.join(", ");
         body.push_str(&format!(
-            "{indent}{{\n{indent}    let value = {var}.to_string();\n{indent}    if ![{allowed}].contains(&value.as_str()) {{\n{indent}        roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}        return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must be one of: {{}}\", {allowed_message:?}), &request_ctx));\n{indent}    }}\n{indent}}}\n"
+            "{indent}{{\n{indent}    let value = {var}.to_string();\n{indent}    if ![{allowed}].contains(&value.as_str()) {{\n{indent}{indent}        return Err(roze_rpc::rpc::invalid_argument_status(format!(\"{field_label} must be one of: {{}}\", {allowed_message:?}), &request_ctx));\n{indent}    }}\n{indent}}}\n"
         ));
     }
 
@@ -974,58 +960,58 @@ fn dive_element_body(rules: &str, var: &str, ty: &str, field_label: &str, indent
             }
             if let Some(equal) = equal {
                 body.push_str(&format!(
-                    "{indent}if {var}.chars().count() != {equal} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} length is invalid\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if {var}.chars().count() != {equal} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} length is invalid\", &request_ctx));\n{indent}}}\n"
                 ));
             } else {
                 if let Some(min) = min {
                     body.push_str(&format!(
-                        "{indent}if {var}.chars().count() < {min} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too short\", &request_ctx));\n{indent}}}\n"
+                        "{indent}if {var}.chars().count() < {min} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too short\", &request_ctx));\n{indent}}}\n"
                     ));
                 }
                 if let Some(max) = max {
                     body.push_str(&format!(
-                        "{indent}if {var}.chars().count() > {max} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too long\", &request_ctx));\n{indent}}}\n"
+                        "{indent}if {var}.chars().count() > {max} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too long\", &request_ctx));\n{indent}}}\n"
                     ));
                 }
             }
             if has_rule(rules, "alpha") {
                 body.push_str(&format!(
-                    "{indent}if !{var}.chars().all(|ch| ch.is_alphabetic()) {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters only\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if !{var}.chars().all(|ch| ch.is_alphabetic()) {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters only\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "alphanum") {
                 body.push_str(&format!(
-                    "{indent}if !{var}.chars().all(|ch| ch.is_alphanumeric()) {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters and numbers only\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if !{var}.chars().all(|ch| ch.is_alphanumeric()) {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain letters and numbers only\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "ascii") {
                 body.push_str(&format!(
-                    "{indent}if !{var}.is_ascii() {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain ASCII characters only\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if !{var}.is_ascii() {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain ASCII characters only\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "code") {
                 body.push_str(&format!(
-                    "{indent}if {var}.is_empty() || !{var}.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be a valid code\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if {var}.is_empty() || !{var}.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be a valid code\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "json") {
                 body.push_str(&format!(
-                    "{indent}if serde_json::from_str::<serde_json::Value>({var}).is_err() {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain valid JSON\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if serde_json::from_str::<serde_json::Value>({var}).is_err() {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must contain valid JSON\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "numeric") {
                 body.push_str(&format!(
-                    "{indent}if {var}.parse::<f64>().is_err() {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be numeric\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if {var}.parse::<f64>().is_err() {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be numeric\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "lowercase") {
                 body.push_str(&format!(
-                    "{indent}if {var}.chars().any(|ch| ch.is_uppercase()) {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be lowercase\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if {var}.chars().any(|ch| ch.is_uppercase()) {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be lowercase\", &request_ctx));\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "uppercase") {
                 body.push_str(&format!(
-                    "{indent}if {var}.chars().any(|ch| ch.is_lowercase()) {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be uppercase\", &request_ctx));\n{indent}}}\n"
+                    "{indent}if {var}.chars().any(|ch| ch.is_lowercase()) {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be uppercase\", &request_ctx));\n{indent}}}\n"
                 ));
             }
         }
@@ -1048,17 +1034,17 @@ fn numeric_range_checks(
     let mut out = String::new();
     if has_rule(rules, "nonnegative") && matches!(map_type(ty).as_str(), "i64" | "i32") {
         out.push_str(&format!(
-            "{indent}if {expr} < &0 {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be non-negative\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} < &0 {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be non-negative\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if has_rule(rules, "page") || has_rule(rules, "limit") {
         out.push_str(&format!(
-            "{indent}if {expr} < &1 {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be at least 1\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} < &1 {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must be at least 1\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if has_rule(rules, "limit") {
         out.push_str(&format!(
-            "{indent}if {expr} > &1000 {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must not exceed 1000\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} > &1000 {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} must not exceed 1000\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if let Some(min) = rule_value(rules, "min")
@@ -1066,7 +1052,7 @@ fn numeric_range_checks(
         .filter(|value| is_number_literal(value))
     {
         out.push_str(&format!(
-            "{indent}if {expr} < &{min} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too small\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} < &{min} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too small\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if let Some(max) = rule_value(rules, "max")
@@ -1074,17 +1060,17 @@ fn numeric_range_checks(
         .filter(|value| is_number_literal(value))
     {
         out.push_str(&format!(
-            "{indent}if {expr} > &{max} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too large\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} > &{max} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too large\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if let Some(min) = rule_value(rules, "gt").filter(|value| is_number_literal(value)) {
         out.push_str(&format!(
-            "{indent}if {expr} <= &{min} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too small\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} <= &{min} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too small\", &request_ctx));\n{indent}}}\n"
         ));
     }
     if let Some(max) = rule_value(rules, "lt").filter(|value| is_number_literal(value)) {
         out.push_str(&format!(
-            "{indent}if {expr} >= &{max} {{\n{indent}    roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too large\", &request_ctx));\n{indent}}}\n"
+            "{indent}if {expr} >= &{max} {{\n{indent}{indent}    return Err(roze_rpc::rpc::invalid_argument_status(\"{field_label} is too large\", &request_ctx));\n{indent}}}\n"
         ));
     }
     out
@@ -1113,7 +1099,7 @@ fn cross_field_validation_checks(
             continue;
         };
         out.push_str(&format!(
-            "        if !({expr} {op} {other}) {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` {message} field `{other_name}`\", &request_ctx));\n        }}\n"
+            "        if !({expr} {op} {other}) {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` {message} field `{other_name}`\", &request_ctx));\n        }}\n"
         ));
     }
     out
@@ -1133,7 +1119,7 @@ fn conditional_required_checks(field: &Field, fields: &[Field], rules: &str, exp
             .collect::<Vec<_>>();
         if !conditions.is_empty() {
             out.push_str(&format!(
-                "        if ({}) && {expr}.is_empty() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
+                "        if ({}) && {expr}.is_empty() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
                 conditions.join(" && ")
             ));
         }
@@ -1149,7 +1135,7 @@ fn conditional_required_checks(field: &Field, fields: &[Field], rules: &str, exp
             .collect::<Vec<_>>();
         if !conditions.is_empty() {
             out.push_str(&format!(
-                "        if !({}) && {expr}.is_empty() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
+                "        if !({}) && {expr}.is_empty() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
                 conditions.join(" || ")
             ));
         }
@@ -1165,7 +1151,7 @@ fn conditional_required_checks(field: &Field, fields: &[Field], rules: &str, exp
             .collect::<Vec<_>>();
         if !conditions.is_empty() {
             out.push_str(&format!(
-                "        if ({}) && {expr}.is_empty() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
+                "        if ({}) && {expr}.is_empty() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
                 conditions.join(" || ")
             ));
         }
@@ -1181,7 +1167,7 @@ fn conditional_required_checks(field: &Field, fields: &[Field], rules: &str, exp
             .collect::<Vec<_>>();
         if !conditions.is_empty() {
             out.push_str(&format!(
-                "        if ({}) && {expr}.is_empty() {{\n            roze_rpc::rpc::finish_method(method_guard, \"invalid_argument\");\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
+                "        if ({}) && {expr}.is_empty() {{\n            return Err(roze_rpc::rpc::invalid_argument_status(\"field `{field_name}` is required\", &request_ctx));\n        }}\n",
                 conditions.join(" || ")
             ));
         }
@@ -1579,21 +1565,17 @@ mod tests {
         let rendered = render_rpc(&spec);
         let rendered_types = crate::generator::types::render_types(&spec.types);
 
+        assert!(rendered
+            .contains("roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), \"GetUser\""));
+        assert!(rendered.contains("|request, request_ctx| async move {"));
+        assert!(!rendered.contains("finish_method("));
         assert!(rendered.contains("roze_validation::validate_or_message_i18n(&req"));
         assert!(rendered.contains("roze_rpc::rpc::invalid_argument_status(message, &request_ctx)"));
-        assert!(rendered.contains("finish_method(method_guard, \"invalid_argument\")"));
         assert!(rendered.contains("roze_rpc::rpc::apply_fallback("));
         assert!(rendered.contains("self.ctx.config.name.as_str(),\n                    err,"));
         assert!(rendered.contains(
             "roze_rpc::rpc::method_fallback(Some(&self.ctx.config.governance), \"GetUser\")"
         ));
-        assert!(rendered.contains("finish_method(method_guard, err.kind())"));
-        assert!(rendered.contains("event = roze_log::events::APPLICATION_LOGIC_STARTED"));
-        assert!(rendered.contains("event = roze_log::events::APPLICATION_LOGIC_COMPLETED"));
-        assert!(rendered.contains("event = roze_log::events::APPLICATION_LOGIC_FAILED"));
-        assert!(rendered.contains("elapsed_ms = logic_started.elapsed().as_millis()"));
-        assert!(rendered.contains("request_id = %request_ctx.request_id()"));
-        assert!(rendered.contains("trace_id = %request_ctx.trace_id()"));
         assert!(rendered.contains("if ![\"active\", \"disabled\"].contains(&value.as_str())"));
         assert!(
             rendered.contains("if (!req.account.to_string().is_empty()) && req.backup.is_empty()")
@@ -1634,7 +1616,6 @@ mod tests {
         assert!(
             server.contains("roze_rpc::rpc::enforce_permissions(&request_ctx, &[\"users:write\"])")
         );
-        assert!(server.contains("finish_method(method_guard, \"permission_denied\")"));
 
         let logic_mod = render_logic_mod(&spec);
         assert!(logic_mod.contains("pub fn current_user_id"));

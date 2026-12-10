@@ -318,9 +318,38 @@ where
 
 impl IntoResponse for roze_error::RozeError {
     fn into_response(self) -> HttpResponse {
-        log_roze_error(&self);
-        rest::error_response(&self)
+        let mut response = rest::error_response(&self);
+        if request_observed() {
+            response.extensions_mut().insert(ResponseErrorFields {
+                code: self.code(),
+                kind: self.kind(),
+            });
+        } else {
+            log_roze_error(&self);
+        }
+        response
     }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ResponseErrorFields {
+    pub code: i32,
+    pub kind: &'static str,
+}
+
+tokio::task_local! {
+    static REQUEST_OBSERVED: ();
+}
+
+#[doc(hidden)]
+pub fn request_observed() -> bool {
+    REQUEST_OBSERVED.try_with(|_| ()).is_ok()
+}
+
+#[doc(hidden)]
+pub async fn scope_request_observation<F: std::future::Future>(future: F) -> F::Output {
+    REQUEST_OBSERVED.scope((), future).await
 }
 
 fn log_roze_error(error: &roze_error::RozeError) {

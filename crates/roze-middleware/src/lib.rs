@@ -21,6 +21,9 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 
+mod http_observation;
+use http_observation::{inject_request_context, observe_http_request, HttpObservationConfig};
+
 static ROUTE_BREAKERS: OnceLock<BreakerRegistry> = OnceLock::new();
 static ROUTE_SHEDDERS: OnceLock<SheddingRegistry> = OnceLock::new();
 
@@ -147,12 +150,30 @@ pub fn apply_common(service: roze_http::Router) -> roze_http::Router {
 }
 
 pub fn apply_common_with_config(
-    mut service: roze_http::Router,
+    service: roze_http::Router,
     config: CommonMiddlewareConfig,
 ) -> roze_http::Router {
-    if config.tracing {
-        service = service.layer(roze_http::middleware::from_fn(trace_http_request));
-    }
+    apply_common_layers(service, config, None)
+}
+
+pub fn apply_common_for_service(
+    service: roze_http::Router,
+    config: CommonMiddlewareConfig,
+    service_name: impl Into<Arc<str>>,
+) -> roze_http::Router {
+    apply_common_layers(service, config, Some(service_name.into()))
+}
+
+fn apply_common_layers(
+    mut service: roze_http::Router,
+    config: CommonMiddlewareConfig,
+    service_name: Option<Arc<str>>,
+) -> roze_http::Router {
+    let observation = HttpObservationConfig {
+        request_context: config.request_context,
+        trust_forwarded_headers: config.trust_forwarded_identity_headers,
+        service_name,
+    };
     if let Some(auth) = config.auth {
         service = service.layer(roze_http::middleware::from_fn_with_state(
             auth,
@@ -160,17 +181,15 @@ pub fn apply_common_with_config(
         ));
     }
     if config.request_context {
-        service = service.layer(roze_http::middleware::from_fn(inject_request_context));
+        service = service.layer(roze_http::middleware::from_fn_with_state(
+            observation.clone(),
+            inject_request_context,
+        ));
     }
     if let Some(trusted_proxies) = config.trusted_proxies {
         service = service.layer(roze_http::middleware::from_fn_with_state(
             trusted_proxies,
             inject_client_ip,
-        ));
-    }
-    if !config.trust_forwarded_identity_headers {
-        service = service.layer(roze_http::middleware::from_fn(
-            strip_untrusted_identity_headers,
         ));
     }
     if let Some(limit) = config.body_limit_bytes {
@@ -193,6 +212,17 @@ pub fn apply_common_with_config(
     }
     if config.cors {
         service = service.layer(cors_layer(config.cors_config.as_ref()));
+    }
+    if config.tracing {
+        service = service.layer(roze_http::middleware::from_fn_with_state(
+            observation,
+            observe_http_request,
+        ));
+    }
+    if !config.trust_forwarded_identity_headers {
+        service = service.layer(roze_http::middleware::from_fn(
+            strip_untrusted_identity_headers,
+        ));
     }
     service
 }
@@ -288,43 +318,6 @@ fn unauthorized_response() -> roze_http::HttpResponse {
     response
 }
 
-async fn trace_http_request(
-    request: roze_http::IncomingRequest,
-    next: roze_http::middleware::Next,
-) -> roze_http::HttpResponse {
-    let method = request.method().clone();
-    let path = request.uri().path().to_string();
-    let (request_id, trace_id) = request
-        .extensions()
-        .get::<Context>()
-        .map(|context| (context.request_id(), context.trace_id()))
-        .unwrap_or_else(|| (String::new(), String::new()));
-    let started = Instant::now();
-    tracing::info!(
-        event = "http.request.started",
-        protocol = "http",
-        method = %method,
-        path = %path,
-        request_id = %request_id,
-        trace_id = %trace_id,
-        "HTTP request started"
-    );
-
-    let response = next.run(request).await;
-    tracing::info!(
-        event = "http.request.completed",
-        protocol = "http",
-        method = %method,
-        path = %path,
-        status = response.status().as_u16(),
-        elapsed_ms = started.elapsed().as_millis(),
-        request_id = %request_id,
-        trace_id = %trace_id,
-        "HTTP request completed"
-    );
-    response
-}
-
 fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
     use roze_http::http::{HeaderName, HeaderValue, Method};
     use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -384,57 +377,13 @@ fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
     layer
 }
 
-async fn inject_request_context(
-    mut request: roze_http::IncomingRequest,
-    next: roze_http::middleware::Next,
-) -> roze_http::HttpResponse {
-    let headers = request
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let context = Context::from_propagation_headers(&headers);
-    let propagation_headers = context.propagation_headers();
-    let locale = context.locale();
-    let request_id = context.request_id();
-    let trace_id = context.trace_id();
-    request.extensions_mut().insert(context);
-
-    let mut response = roze_error::scope_error_context(
-        locale,
-        Some(request_id),
-        Some(trace_id),
-        next.run(request),
-    )
-    .await;
-    for name in [
-        roze_context::REQUEST_ID_HEADER,
-        roze_context::TRACE_ID_HEADER,
-    ] {
-        let Some(value) = propagation_headers.get(name) else {
-            continue;
-        };
-        let (Ok(name), Ok(value)) = (
-            name.parse::<roze_http::http::HeaderName>(),
-            value.parse::<roze_http::http::HeaderValue>(),
-        ) else {
-            continue;
-        };
-        response.headers_mut().insert(name, value);
-    }
-    response
-}
-
 async fn strip_untrusted_identity_headers(
     mut request: roze_http::IncomingRequest,
     next: roze_http::middleware::Next,
 ) -> roze_http::HttpResponse {
     strip_identity_headers(request.headers_mut());
+    request.headers_mut().remove(roze_trace::TRACEPARENT_HEADER);
+    request.headers_mut().remove(roze_trace::TRACESTATE_HEADER);
     next.run(request).await
 }
 
@@ -631,6 +580,7 @@ pub struct RouteGuard {
     breaker_permit: Option<BreakerPermit>,
     shedding: Option<RouteSheddingConfig>,
     finished: bool,
+    observed: bool,
 }
 
 impl Drop for RouteGuard {
@@ -640,7 +590,8 @@ impl Drop for RouteGuard {
         }
 
         let elapsed = self.started.elapsed();
-        tracing::warn!(
+        if !self.observed {
+            tracing::warn!(
             event = "rest.route.cancelled",
             protocol = "rest",
             service = %self.service,
@@ -650,7 +601,8 @@ impl Drop for RouteGuard {
             request_id = %self.request_id,
             trace_id = %self.trace_id,
             "REST route cancelled"
-        );
+            );
+        }
         if let (Some(config), Some(permit)) = (self.breaker, self.breaker_permit) {
             route_breaker_cancel(&self.key, permit, &config);
             if permit == BreakerPermit::Probe {
@@ -869,7 +821,9 @@ pub fn begin_route(
     };
     let request_id = request_ctx.request_id();
     let trace_id = request_ctx.trace_id();
-    tracing::info!(
+    let observed = roze_http::response::request_observed();
+    if !observed {
+        tracing::info!(
         event = "rest.route.started",
         protocol = "rest",
         service = %service,
@@ -878,7 +832,8 @@ pub fn begin_route(
         request_id = %request_id,
         trace_id = %trace_id,
         "REST route started"
-    );
+        );
+    }
     Ok((
         request_ctx,
         RouteGuard {
@@ -893,6 +848,7 @@ pub fn begin_route(
             breaker_permit,
             shedding: policy.shedding,
             finished: false,
+            observed,
         },
     ))
 }
@@ -909,7 +865,8 @@ pub fn finish_route(mut guard: RouteGuard, success: bool, status: impl Into<Stri
         route_shedding_record(&guard.key, shedding_success, elapsed, &config);
     }
     guard.finished = true;
-    tracing::info!(
+    if !guard.observed {
+        tracing::info!(
         event = "rest.route.completed",
         protocol = "rest",
         service = %guard.service,
@@ -921,7 +878,8 @@ pub fn finish_route(mut guard: RouteGuard, success: bool, status: impl Into<Stri
         request_id = %guard.request_id,
         trace_id = %guard.trace_id,
         "REST route completed"
-    );
+        );
+    }
     roze_metrics::record_http_request(success, elapsed);
     roze_metrics::record_http_route(
         guard.service.as_str(),
@@ -1474,8 +1432,8 @@ pub async fn fail_idempotency(
     key: &str,
     fingerprint: &str,
 ) {
-    if let Err(error) = store.fail(scope, key, fingerprint).await {
-        tracing::warn!(scope, key, error = %error, "failed to release idempotency request");
+    if store.fail(scope, key, fingerprint).await.is_err() {
+        tracing::warn!(scope, "failed to release idempotency request");
     }
 }
 

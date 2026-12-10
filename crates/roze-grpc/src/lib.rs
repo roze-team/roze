@@ -323,6 +323,9 @@ pub fn apply_context<T>(request: &mut Request<T>, context: &Context) {
         roze_context::TRACE_ID_HEADER,
         &context.trace_id(),
     );
+    for (name, value) in context.trace_headers() {
+        insert_metadata(request.metadata_mut(), name, &value);
+    }
     if let Some(timeout) = context.remaining_timeout() {
         let timeout_ms = timeout.as_millis().to_string();
         insert_metadata(

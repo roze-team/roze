@@ -15565,7 +15565,7 @@ roze-config.workspace = true
             fs::read_to_string(out.join("src/svc/mod.rs")).expect("read service context");
         assert!(service_context.contains("pub rate_limiter: Arc<roze_rate_limit::RateLimiter>"));
         let server = fs::read_to_string(out.join("src/server/mod.rs")).expect("read server");
-        assert!(server.contains("enforce_method_rate_limit"));
+        assert!(server.contains("roze_rpc::rpc::run_method("));
 
         fs::remove_dir_all(root).expect("remove test output");
     }

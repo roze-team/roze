@@ -30,6 +30,11 @@ tonic-health.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+roze-http = { path = "../roze-http" }
+roze-log = { path = "../roze-log" }
+roze-middleware = { path = "../roze-middleware" }
+tempfile.workspace = true
+tower.workspace = true
 
 [[bench]]
 name = "memory_registry"

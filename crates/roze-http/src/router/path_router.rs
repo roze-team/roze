@@ -189,7 +189,6 @@ impl PathRouter {
             tracing::debug!(
                 protocol = "http",
                 method = %parts.method,
-                path = %parts.uri.path(),
                 outcome = "not_found",
                 "REST route match completed"
             );
@@ -227,7 +226,6 @@ impl PathRouter {
         tracing::debug!(
             protocol = "http",
             method = %parts.method,
-            path = %parts.uri.path(),
             matched_path = %group.path,
             outcome = if route.is_some() { "matched" } else { "method_not_allowed" },
             "REST route match completed"

@@ -105,6 +105,8 @@ bounded fields:
 - `service` and `protocol`
 - `operation`, route, method, or topic
 - `request_id` and `trace_id` for request/message-scoped work
+- `span_id` for HTTP requests and generated unary gRPC methods, with
+  `parent_span_id` when the request has an accepted W3C parent
 - `elapsed_ms`, outcome, status, numeric code, and `error_kind` where applicable
 - `response_kind: html` and `content_type: text/html; charset=utf-8` for Maud
 
@@ -127,8 +129,26 @@ Configuration redaction protects `Debug` formatting only. It does not make
 ## Generated code
 
 Generated binaries bind the returned `TracingGuard` for the complete service
-lifetime. REST/RPC logic emits started and exactly one completed/failed event
-with elapsed time and request correlation. Maud rendering emits
-`html.render.completed` with render time and content type, never the HTML body.
+lifetime. The HTTP and gRPC boundaries emit a started event and one terminal
+event with matching correlation fields. Terminals use `completed`, `rejected`,
+`failed`, or `cancelled` and include `elapsed_ms` and the protocol status when
+available. HTTP uses the response's numeric `status`. gRPC uses the numeric
+`grpc_code`. Permission, validation, and policy rejections are classified
+separately from failures. Maud rendering emits `html.render.completed` with
+render time and content type and omits the HTML body.
+
+HTTP accepts W3C parent headers when `trust_forwarded_identity_headers` is
+enabled. Generated gRPC methods accept trace metadata on the existing internal
+RPC boundary. Duplicate or invalid `traceparent` values start a local root.
+Each boundary creates a server span, including when no OTLP endpoint is
+configured. Outbound Roze context propagation writes that hop's span ID into
+`traceparent` and carries valid `tracestate`. Existing explicit `x-trace-id`
+values remain the application correlation ID. When a request supplies only
+a trusted W3C parent, its trace ID also fills the application correlation field.
+HTTP response headers and gRPC response metadata keep their existing shape.
+
+Regenerate framework-owned adapters with the matching `rozectl --update`
+workflow after updating the Roze revision.
+
 Stream consumers retain topic/partition/offset/attempt and trace context but do
 not log message payloads.

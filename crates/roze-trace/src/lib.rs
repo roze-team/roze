@@ -1,3 +1,7 @@
+mod request;
+
+pub use request::{remote_parent, RequestSpan, SpanContext, TRACEPARENT_HEADER, TRACESTATE_HEADER};
+
 use tracing::Span;
 
 pub const TRACE_ID_HEADER: &str = "x-trace-id";

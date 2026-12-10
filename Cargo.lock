@@ -4454,15 +4454,20 @@ dependencies = [
  "roze-error",
  "roze-grpc",
  "roze-health",
+ "roze-http",
  "roze-jwt",
+ "roze-log",
  "roze-metrics",
+ "roze-middleware",
  "roze-rate-limit",
  "roze-resilience",
  "roze-trace",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tonic-health",
+ "tower",
  "tracing",
 ]
 
@@ -4608,6 +4613,8 @@ version = "1.0.0"
 name = "roze-trace"
 version = "1.0.0"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
  "tracing",
  "uuid",
 ]

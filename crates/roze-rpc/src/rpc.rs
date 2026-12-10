@@ -35,6 +35,10 @@ use roze_trace::generate_trace_id;
 use tokio::time::sleep;
 use tracing::info;
 
+mod method_observation;
+use method_observation::method_observed;
+pub use method_observation::run_method;
+
 static METHOD_BREAKERS: OnceLock<BreakerRegistry> = OnceLock::new();
 static METHOD_SHEDDERS: OnceLock<SheddingRegistry> = OnceLock::new();
 static CLIENT_BREAKERS: OnceLock<BreakerRegistry> = OnceLock::new();
@@ -818,6 +822,9 @@ pub fn apply_request_context<T>(request: &mut Request<T>, context: &Context) {
         roze_context::TRACE_ID_HEADER,
         &context.trace_id(),
     );
+    for (name, value) in context.trace_headers() {
+        insert_metadata(request.metadata_mut(), name, &value);
+    }
     if let Some(timeout) = context.remaining_timeout() {
         // Preserve a still-live deadline when sub-millisecond precision is
         // lost at the metadata boundary. Encoding `0` would make the
@@ -937,7 +944,9 @@ pub fn reconcile_retry_budget<T>(context: &Context, result: &Result<Response<T>,
 pub fn status_from_error(error: RozeError, context: &Context) -> Status {
     let code = grpc_code_from_error(&error);
     let locale = context.locale();
-    log_rpc_error(&error, code, context);
+    if !method_observed() {
+        log_rpc_error(&error, code, context);
+    }
     let mut metadata = MetadataMap::new();
     insert_metadata(
         &mut metadata,
@@ -1009,7 +1018,6 @@ fn log_rpc_error(error: &RozeError, grpc_code: Code, context: &Context) {
             error_kind = error.kind(),
             request_id = %request_id,
             trace_id = %trace_id,
-            error = %error,
             "RPC method failed"
         );
     } else {
@@ -1022,7 +1030,6 @@ fn log_rpc_error(error: &RozeError, grpc_code: Code, context: &Context) {
             error_kind = error.kind(),
             request_id = %request_id,
             trace_id = %trace_id,
-            error = %error,
             "RPC method rejected"
         );
     }
@@ -1291,6 +1298,7 @@ pub struct MethodGuard {
     breaker_permit: Option<BreakerPermit>,
     shedding: Option<MethodSheddingConfig>,
     finished: bool,
+    observed: bool,
 }
 
 impl Drop for MethodGuard {
@@ -1299,7 +1307,8 @@ impl Drop for MethodGuard {
             return;
         }
 
-        tracing::warn!(
+        if !self.observed {
+            tracing::warn!(
             event = "rpc.method.cancelled",
             protocol = "rpc",
             service = %self.service,
@@ -1308,7 +1317,8 @@ impl Drop for MethodGuard {
             request_id = %self.request_id,
             trace_id = %self.trace_id,
             "RPC method cancelled"
-        );
+            );
+        }
 
         let elapsed = self.started_at.elapsed();
         if let (Some(config), Some(permit)) = (self.breaker, self.breaker_permit) {
@@ -1508,7 +1518,9 @@ pub fn begin_method(
     };
     let request_id = request_ctx.request_id();
     let trace_id = request_ctx.trace_id();
-    tracing::info!(
+    let observed = method_observed();
+    if !observed {
+        tracing::info!(
         event = "rpc.method.started",
         protocol = "rpc",
         service = %service,
@@ -1516,7 +1528,8 @@ pub fn begin_method(
         request_id = %request_id,
         trace_id = %trace_id,
         "RPC method started"
-    );
+        );
+    }
     Ok((
         request_ctx,
         MethodGuard {
@@ -1530,6 +1543,7 @@ pub fn begin_method(
             breaker_permit,
             shedding: policy.shedding,
             finished: false,
+            observed,
         },
     ))
 }
@@ -1551,7 +1565,8 @@ pub fn finish_method(mut guard: MethodGuard, code: impl Into<String>) {
         method_shedding_record(&guard.key, success, elapsed, &config);
     }
     guard.finished = true;
-    tracing::info!(
+    if !guard.observed {
+        tracing::info!(
         event = "rpc.method.completed",
         protocol = "rpc",
         service = %guard.service,
@@ -1562,7 +1577,8 @@ pub fn finish_method(mut guard: MethodGuard, code: impl Into<String>) {
         request_id = %guard.request_id,
         trace_id = %guard.trace_id,
         "RPC method completed"
-    );
+        );
+    }
     record_rpc_method(guard.service.as_str(), guard.method.as_str(), code, elapsed);
 }
 

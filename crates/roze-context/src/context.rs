@@ -1,4 +1,5 @@
 use roze_trace::generate_trace_id as trace_generate_trace_id;
+use roze_trace::{RequestSpan, SpanContext, TRACEPARENT_HEADER, TRACESTATE_HEADER};
 use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
@@ -110,6 +111,7 @@ impl<T: 'static> ContextKey<T> {
 #[derive(Clone)]
 pub struct Context {
     inner: Arc<ContextInner>,
+    span: Option<SpanContext>,
 }
 
 struct ContextInner {
@@ -240,7 +242,52 @@ impl Context {
     ) -> Self {
         Self {
             inner: Arc::new(ContextInner::new(request_id.into(), trace_id.into())),
+            span: None,
         }
+    }
+
+    pub fn span_id(&self) -> Option<String> {
+        self.span.as_ref().map(|span| span.span_id().to_string())
+    }
+
+    /// Start a new hop, preserving the legacy correlation ID when explicitly supplied.
+    pub fn start_request_span(
+        self,
+        name: &'static str,
+        parent: Option<SpanContext>,
+        has_legacy_trace_id: bool,
+    ) -> (Self, RequestSpan) {
+        let trace_id = match &parent {
+            Some(parent) if !has_legacy_trace_id => parent.trace_id().to_string(),
+            _ => self.trace_id(),
+        };
+        let span = RequestSpan::start(name, &trace_id, parent);
+        let mut context = self.fork().with_trace_id(trace_id);
+        context.span = Some(span.span_context().clone());
+        (context, span)
+    }
+
+    /// W3C headers for outgoing requests, including this hop's span as the remote parent.
+    pub fn trace_headers(&self) -> impl Iterator<Item = (&'static str, String)> {
+        let (traceparent, tracestate) = self.span.as_ref().map_or((None, None), |span| {
+            let traceparent = format!(
+                "00-{}-{}-{:02x}",
+                span.trace_id(),
+                span.span_id(),
+                u8::from(span.is_sampled())
+            );
+            let tracestate = span.trace_state().header();
+            (
+                Some(traceparent),
+                (!tracestate.is_empty()).then_some(tracestate),
+            )
+        });
+        [
+            (TRACEPARENT_HEADER, traceparent),
+            (TRACESTATE_HEADER, tracestate),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
     }
 
     pub fn request_id(&self) -> String {
@@ -513,6 +560,10 @@ impl Context {
         let mut headers = BTreeMap::new();
         headers.insert(REQUEST_ID_HEADER.to_string(), self.request_id());
         headers.insert(TRACE_ID_HEADER.to_string(), self.trace_id());
+        headers.extend(
+            self.trace_headers()
+                .map(|(key, value)| (key.to_string(), value)),
+        );
         if let Some(timeout) = self.remaining_timeout() {
             headers.insert(
                 TIMEOUT_HEADER.to_string(),
@@ -768,6 +819,7 @@ impl Context {
         let cancel_reason = Arc::clone(&self.inner.cancel_reason);
 
         Self {
+            span: self.span.clone(),
             inner: Arc::new(ContextInner {
                 request_id: Mutex::new(request_id),
                 trace_id: Mutex::new(trace_id),

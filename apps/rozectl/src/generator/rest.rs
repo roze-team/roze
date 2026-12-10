@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(event = "rest.router.constructed", protocol = "rest", "REST router constructed");
     let app = middleware::app::apply(app, ctx);
     tracing::info!(event = "rest.middleware.application_applied", protocol = "rest", "application middleware hook applied");
-    let app = roze_middleware::apply_common_with_config(app, middleware_config);
+    let app = roze_middleware::apply_common_for_service(app, middleware_config, service_name.clone());
     tracing::info!(event = "rest.middleware.common_applied", protocol = "rest", "Roze common middleware applied");
     if rest.connect_info {
         group.add(RestService::new(
@@ -1473,9 +1473,8 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
     } else {
         format!("ApiResponse<{}>", route.response)
     };
-    let response_kind = if route.maud { "html" } else { "json" };
     let wrapped_response = if route.maud {
-        "{ let render_started = std::time::Instant::now(); let html = resp.into_string(); tracing::info!(event = roze_log::events::HTML_RENDER_COMPLETED, protocol = \"rest\", service = %ctx.config.name, operation = \"html\", response_kind = \"html\", content_type = \"text/html; charset=utf-8\", render_elapsed_ms = render_started.elapsed().as_millis(), request_id = %logic_request_id, trace_id = %logic_trace_id, \"HTML rendering completed\"); roze_http::Html(html) }"
+        "{ let render_started = std::time::Instant::now(); let html = resp.into_string(); tracing::info!(event = roze_log::events::HTML_RENDER_COMPLETED, protocol = \"rest\", service = %ctx.config.name, operation = \"html\", response_kind = \"html\", content_type = \"text/html; charset=utf-8\", render_elapsed_ms = render_started.elapsed().as_millis(), request_id = %logic_request_id, trace_id = %logic_trace_id, span_id = logic_span_id.as_deref(), \"HTML rendering completed\"); roze_http::Html(html) }"
     } else if raw_response {
         "Json(resp)"
     } else {
@@ -1607,10 +1606,12 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
             wrapped_response = wrapped_response,
         ));
     }
+    if route.maud {
+        out.push_str("    let logic_request_id = request_ctx.request_id();\n    let logic_trace_id = request_ctx.trace_id();\n    let logic_span_id = request_ctx.span_id();\n");
+    }
     out.push_str(&format!(
-        "    let logic_request_id = request_ctx.request_id();\n    let logic_trace_id = request_ctx.trace_id();\n    tracing::info!(event = roze_log::events::APPLICATION_LOGIC_STARTED, protocol = \"rest\", service = %ctx.config.name, operation = {handler:?}, response_kind = {response_kind:?}, request_id = %logic_request_id, trace_id = %logic_trace_id, \"REST application logic started\");\n    let logic_started = std::time::Instant::now();\n    let timeout_enabled = ctx.config.rest.as_ref().is_none_or(|rest| rest.middlewares.timeout);\n    let timeout = timeout_enabled.then(|| request_ctx.remaining_timeout()).flatten();\n    let logic = crate::logic::{handler}(ctx.clone(), request_ctx, req);\n    let result = match timeout {{\n        Some(timeout) => match tokio::time::timeout(timeout, logic).await {{\n            Ok(result) => result,\n            Err(_) => Err(RozeError::Internal(\"request timeout\".to_string())),\n        }},\n        None => logic.await,\n    }};\n    match &result {{\n        Ok(_) => tracing::info!(event = roze_log::events::APPLICATION_LOGIC_COMPLETED, protocol = \"rest\", service = %ctx.config.name, operation = {handler:?}, response_kind = {response_kind:?}, elapsed_ms = logic_started.elapsed().as_millis(), request_id = %logic_request_id, trace_id = %logic_trace_id, \"REST application logic completed\"),\n        Err(error) => tracing::error!(event = roze_log::events::APPLICATION_LOGIC_FAILED, protocol = \"rest\", service = %ctx.config.name, operation = {handler:?}, response_kind = {response_kind:?}, elapsed_ms = logic_started.elapsed().as_millis(), code = error.code(), error_kind = error.kind(), request_id = %logic_request_id, trace_id = %logic_trace_id, \"REST application logic failed\"),\n    }}\n",
+        "    let timeout_enabled = ctx.config.rest.as_ref().is_none_or(|rest| rest.middlewares.timeout);\n    let timeout = timeout_enabled.then(|| request_ctx.remaining_timeout()).flatten();\n    let logic = crate::logic::{handler}(ctx.clone(), request_ctx, req);\n    let result = match timeout {{\n        Some(timeout) => match tokio::time::timeout(timeout, logic).await {{\n            Ok(result) => result,\n            Err(_) => Err(RozeError::Internal(\"request timeout\".to_string())),\n        }},\n        None => logic.await,\n    }};\n",
         handler = handler,
-        response_kind = response_kind,
     ));
     if uses_idempotency {
         out.push_str(&format!(
@@ -1688,7 +1689,7 @@ fn render_websocket_route_handler(spec: &ApiSpec, route: &crate::parser::RestRou
     }
     out.push_str("    roze_middleware::finish_route(route_guard, true, \"101\");\n");
     out.push_str(&format!(
-        "    Ok(upgrade.with_shutdown(websocket_shutdown.listener()).on_upgrade(move |socket| async move {{\n        let request_id = request_ctx.request_id();\n        let trace_id = request_ctx.trace_id();\n        tracing::info!(event = roze_log::events::APPLICATION_LOGIC_STARTED, protocol = \"websocket\", operation = {handler:?}, request_id = %request_id, trace_id = %trace_id, \"WebSocket application logic started\");\n        let logic_started = std::time::Instant::now();\n        match crate::logic::{handler}(ctx, request_ctx, socket).await {{\n            Ok(()) => tracing::info!(event = roze_log::events::APPLICATION_LOGIC_COMPLETED, protocol = \"websocket\", operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), request_id = %request_id, trace_id = %trace_id, \"WebSocket application logic completed\"),\n            Err(error) => tracing::error!(event = roze_log::events::APPLICATION_LOGIC_FAILED, protocol = \"websocket\", operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), code = error.code(), error_kind = error.kind(), request_id = %request_id, trace_id = %trace_id, \"WebSocket application logic failed\"),\n        }}\n    }}))\n",
+        "    Ok(upgrade.with_shutdown(websocket_shutdown.listener()).on_upgrade(move |socket| async move {{\n        let request_id = request_ctx.request_id();\n        let trace_id = request_ctx.trace_id();\n        let span_id = request_ctx.span_id();\n        tracing::info!(event = roze_log::events::APPLICATION_LOGIC_STARTED, protocol = \"websocket\", operation = {handler:?}, request_id = %request_id, trace_id = %trace_id, span_id = span_id.as_deref(), \"WebSocket application logic started\");\n        let logic_started = std::time::Instant::now();\n        match crate::logic::{handler}(ctx, request_ctx, socket).await {{\n            Ok(()) => tracing::info!(event = roze_log::events::APPLICATION_LOGIC_COMPLETED, protocol = \"websocket\", operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), request_id = %request_id, trace_id = %trace_id, span_id = span_id.as_deref(), \"WebSocket application logic completed\"),\n            Err(error) => tracing::error!(event = roze_log::events::APPLICATION_LOGIC_FAILED, protocol = \"websocket\", operation = {handler:?}, elapsed_ms = logic_started.elapsed().as_millis(), code = error.code(), error_kind = error.kind(), request_id = %request_id, trace_id = %trace_id, span_id = span_id.as_deref(), \"WebSocket application logic failed\"),\n        }}\n    }}))\n",
         handler = handler,
     ));
     out.push_str("}\n\n");
@@ -3011,11 +3012,6 @@ mod tests {
         .expect("valid api");
 
         let handlers = render_handlers(&spec);
-        assert!(handlers.contains("event = roze_log::events::APPLICATION_LOGIC_STARTED"));
-        assert!(handlers.contains("event = roze_log::events::APPLICATION_LOGIC_COMPLETED"));
-        assert!(handlers.contains("event = roze_log::events::APPLICATION_LOGIC_FAILED"));
-        assert!(handlers.contains("request_id = %logic_request_id"));
-        assert!(handlers.contains("trace_id = %logic_trace_id"));
         assert!(handlers.contains("GetUserReqPath"));
         assert!(handlers.contains("GetUserReqQuery"));
         assert!(handlers.contains("GetUserReqForm"));
@@ -3234,7 +3230,9 @@ mod tests {
             .contains("rest.connect_info must be enabled when trusted_proxy_cidrs are configured"));
         assert!(main.contains("let auth_config = config.auth.clone();"));
         assert!(main.contains("auth_config.as_ref()"));
-        assert!(main.contains("apply_common_with_config(app, middleware_config)"));
+        assert!(
+            main.contains("apply_common_for_service(app, middleware_config, service_name.clone())")
+        );
         assert!(main.contains("\"REST middleware plan resolved\""));
         assert!(main.contains("\"REST router constructed\""));
 
