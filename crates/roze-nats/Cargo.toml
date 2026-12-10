@@ -22,7 +22,7 @@ async-nats = { version = "0.53.0", default-features = false, features = [
     "nuid",
 ] }
 futures-util.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
