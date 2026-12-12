@@ -184,34 +184,24 @@ Roze 1.0 supports signed-tag Git installation and local checkout installation.
 The crates.io publication state is tracked separately in the
 [release policy](docs/release.md).
 
-Install from GitHub:
+Clone the repository and run the source installer on Linux.
 
 ```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl
+git clone https://github.com/roze-team/roze.git
+cd roze
+bash scripts/install-rozectl.sh
 ```
 
-After the signed tag is published, install the exact stable 1.0 release with:
+The installer keeps build files outside `/tmp` and bypasses compiler wrappers for
+this build. Set `ROZECTL_BUILD_DIR` to a volume with sufficient quota. Linux
+x86-64 binaries are available from successful [rozectl workflow runs](https://github.com/roze-team/roze/actions/workflows/rozectl.yml).
+See the [installation guide](docs/usage/README.md#install-rozectl) for upgrade
+and binary installation commands.
+
+Use Cargo from an existing checkout on other platforms.
 
 ```bash
-cargo install --git https://github.com/roze-team/roze.git --tag v1.0.0 rozectl
-```
-
-Force reinstall or upgrade an existing binary:
-
-```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl --force
-```
-
-Install from a local checkout:
-
-```bash
-cargo install --path apps/rozectl
-```
-
-Force reinstall from a local checkout:
-
-```bash
-cargo install --path apps/rozectl --force
+cargo install --locked --path apps/rozectl
 ```
 
 Verify the installation:

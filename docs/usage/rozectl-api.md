@@ -36,20 +36,8 @@ Generated contract changes follow Semantic Versioning and the gate policy.
 Runtime evidence is tracked independently in [Module Maturity Matrix](../maturity.md)
 and [Production Evidence](../production-evidence.md).
 
-Install `rozectl` first if the binary is not available:
-
-```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl
-```
-
-Force reinstall or upgrade an existing binary:
-
-```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl --force
-```
-
-See [usage documentation](./README.md#install-rozectl) for local install,
-upgrade, and PATH troubleshooting.
+See the [installation guide](./README.md#install-rozectl) for the source
+installer, Linux binaries, and PATH troubleshooting.
 
 Inspect the installed binary environment or upgrade through the CLI:
 
@@ -3037,11 +3025,13 @@ inspection while keeping Roze-specific names.
 `rozectl upgrade` runs:
 
 ```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl --force
+cargo install --git https://github.com/roze-team/roze.git rozectl --locked --force
 ```
 
 Use `--repo`, `--branch`, or `--rev` to pin another source, and `--dry-run` to
-print the cargo command without executing it.
+print the install arguments without executing them. The upgrade builds with
+system Git and clears compiler wrappers for its Cargo process. Set
+`ROZECTL_BUILD_DIR` to place all upgrade build files on a volume with available quota.
 
 ## Current limitations
 

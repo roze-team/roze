@@ -1,6 +1,7 @@
 name: rozectl
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "apps/rozectl/**"
@@ -12,8 +13,10 @@ on:
       - "docs/contracts/model-*.md"
       - "docs/contracts/generator-extensions.md"
       - "scripts/model-parity-gate.sh"
+      - "scripts/install-rozectl.sh"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/rozectl.yml"
   pull_request:
     paths:
@@ -26,11 +29,40 @@ on:
       - "docs/contracts/model-*.md"
       - "docs/contracts/generator-extensions.md"
       - "scripts/model-parity-gate.sh"
+      - "scripts/install-rozectl.sh"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/rozectl.yml"
 
 jobs:
+  linux-binary:
+    name: Build Linux x86-64 CLI
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Install with an isolated build directory
+        shell: bash
+        run: |
+          printf '#!/bin/sh\nexit 254\n' > "$RUNNER_TEMP/failing-rustc-wrapper"
+          chmod +x "$RUNNER_TEMP/failing-rustc-wrapper"
+          RUSTC_WRAPPER="$RUNNER_TEMP/failing-rustc-wrapper" \
+          RUSTC_WORKSPACE_WRAPPER="$RUNNER_TEMP/failing-rustc-wrapper" \
+          ROZECTL_BUILD_DIR="$RUNNER_TEMP/rozectl-build" \
+            bash scripts/install-rozectl.sh --root "$RUNNER_TEMP/rozectl-install"
+          "$RUNNER_TEMP/rozectl-install/bin/rozectl" --version
+          "$RUNNER_TEMP/rozectl-install/bin/rozectl" api client mobile --help
+          tar -C "$RUNNER_TEMP/rozectl-install/bin" -czf rozectl-linux-x86_64.tar.gz rozectl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rozectl-linux-x86_64-${{ github.sha }}
+          path: rozectl-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   lint:
     runs-on: ubuntu-latest
     steps:

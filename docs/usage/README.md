@@ -58,30 +58,40 @@ services.
 
 `rozectl` is the Roze code generator. It is a Rust binary in `apps/rozectl`.
 
-Install the latest version from GitHub:
-
-```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl
-```
-
-Upgrade or overwrite an existing installation:
-
-```bash
-cargo install --git https://github.com/roze-team/roze.git rozectl --force
-```
-
-Install from a local checkout:
+Clone the repository and run the source installer on Linux.
 
 ```bash
 git clone https://github.com/roze-team/roze.git
 cd roze
-cargo install --path apps/rozectl
+bash scripts/install-rozectl.sh
 ```
 
-Force reinstall from a local checkout:
+The installer uses Git for Cargo dependencies, builds with the checked-in lockfile,
+and clears the Rust compiler wrappers for its Cargo process. Temporary files and
+build outputs use `${XDG_CACHE_HOME:-$HOME/.cache}/rozectl/install`. For a quota-limited
+home directory, set `ROZECTL_BUILD_DIR` to a writable volume with available quota.
 
 ```bash
-cargo install --path apps/rozectl --force
+ROZECTL_BUILD_DIR=/path/to/build-volume/rozectl \
+  bash scripts/install-rozectl.sh --force
+```
+
+To install without compiling on Linux x86-64, open a successful
+[rozectl workflow run](https://github.com/roze-team/roze/actions/workflows/rozectl.yml)
+for your commit and download its `rozectl-linux-x86_64-<commit>` artifact. Extract the
+artifact ZIP first, then install the binary from the tarball.
+
+```bash
+tar -xzf rozectl-linux-x86_64.tar.gz
+install -Dm755 rozectl "$HOME/.local/bin/rozectl"
+export PATH="$HOME/.local/bin:$PATH"
+rozectl --version
+```
+
+Use Cargo from an existing checkout on other platforms.
+
+```bash
+cargo install --locked --path apps/rozectl
 ```
 
 During local framework development, you can run without installing:

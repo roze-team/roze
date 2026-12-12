@@ -5037,6 +5037,7 @@ fn run_upgrade(
         "--git".to_string(),
         repo.to_string(),
         "rozectl".to_string(),
+        "--locked".to_string(),
         "--force".to_string(),
     ];
     if let Some(branch) = branch {
@@ -5053,14 +5054,52 @@ fn run_upgrade(
         return Ok(());
     }
 
+    let build_root = upgrade_build_root()?;
+    let temp_dir = build_root.join("tmp");
+    let target_dir = build_root.join("target");
+    for dir in [&temp_dir, &target_dir] {
+        fs::create_dir_all(dir).with_context(|| {
+            format!("could not create upgrade build directory {}", dir.display())
+        })?;
+    }
     let status = Command::new("cargo")
         .args(&args)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
+        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("TMPDIR", &temp_dir)
+        .env("TMP", &temp_dir)
+        .env("TEMP", &temp_dir)
         .status()
         .context("failed to run cargo install for rozectl upgrade")?;
     if !status.success() {
-        anyhow::bail!("rozectl upgrade failed with status {status}");
+        anyhow::bail!(
+            "rozectl upgrade failed with status {status}; build files are in {}",
+            build_root.display()
+        );
     }
     Ok(())
+}
+
+fn upgrade_build_root() -> anyhow::Result<PathBuf> {
+    let variable = |name| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(root) = variable("ROZECTL_BUILD_DIR") {
+        return Ok(std::path::absolute(root)?);
+    }
+    let cache = if cfg!(windows) {
+        variable("LOCALAPPDATA").or_else(|| variable("USERPROFILE").map(|p| p.join(".cache")))
+    } else {
+        variable("XDG_CACHE_HOME").or_else(|| variable("HOME").map(|p| p.join(".cache")))
+    };
+    let cache = cache.context("set ROZECTL_BUILD_DIR to a writable directory for the upgrade")?;
+    Ok(std::path::absolute(cache.join("rozectl/install"))?)
 }
 
 fn resolve_client_out(dir: PathBuf, out: Option<PathBuf>, default_name: &str) -> PathBuf {
