@@ -63,6 +63,33 @@ jobs:
           path: rozectl-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  windows-binary:
+    name: Build Windows x86-64 CLI
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rozectl-release
+
+      - name: Build and verify release binary
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +1.98.0 build --locked --release -p rozectl
+          & ./target/release/rozectl.exe --version
+          $helpText = & ./target/release/rozectl.exe api client mobile --help
+          if (-not ($helpText -match '\bswift\b')) { throw 'Swift SDK command is missing from the package' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rozectl-windows-x86_64-${{ github.sha }}
+          path: target/release/rozectl.exe
+          if-no-files-found: error
+
   lint:
     runs-on: ubuntu-latest
     steps:

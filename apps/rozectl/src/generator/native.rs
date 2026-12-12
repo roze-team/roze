@@ -2164,8 +2164,13 @@ service Inventory { rpc Put(stream common.Item) returns (common.Item); }
         )
         .unwrap();
         let out = temp.path().join("generated");
-        generate_rpc_client_from_proto(&proto, &[imports.clone()], &out, GenerateMode::Create)
-            .unwrap();
+        generate_rpc_client_from_proto(
+            &proto,
+            std::slice::from_ref(&imports),
+            &out,
+            GenerateMode::Create,
+        )
+        .unwrap();
         let files = out.join("src/rozectl_proto");
         let types = fs::read_to_string(files.join("catalog.v1.rs")).unwrap();
         assert!(types.contains("CatalogClient"));

@@ -58,6 +58,32 @@ services.
 
 `rozectl` is the Roze code generator. It is a Rust binary in `apps/rozectl`.
 
+### Windows x86-64
+
+For a prebuilt CLI, download the `rozectl-windows-x86_64-<commit>` ZIP from the
+[rozectl workflow run](https://github.com/roze-team/roze/actions/workflows/rozectl.yml)
+for your commit. Save it as `rozectl-windows-x86_64.zip` and extract it into your
+Cargo bin directory.
+
+```powershell
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$bin = Join-Path $cargoHome 'bin'
+Expand-Archive -LiteralPath '.\rozectl-windows-x86_64.zip' -DestinationPath $bin -Force
+& (Join-Path $bin 'rozectl.exe') --version
+```
+
+For a source install with rustup, select the repository toolchain explicitly
+and reuse a persistent build directory.
+
+```powershell
+$buildDir = Join-Path $env:LOCALAPPDATA 'rozectl\cargo-target'
+$env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+$env:CARGO_BUILD_BUILD_DIR = $buildDir
+cargo +1.98.0 install --git https://github.com/roze-team/roze.git --locked --target-dir $buildDir --force rozectl
+```
+
+### Linux x86-64
+
 Clone the repository and run the source installer on Linux.
 
 ```bash

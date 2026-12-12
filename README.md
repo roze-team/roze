@@ -193,8 +193,8 @@ bash scripts/install-rozectl.sh
 ```
 
 The installer keeps build files outside `/tmp` and bypasses compiler wrappers for
-this build. Set `ROZECTL_BUILD_DIR` to a volume with sufficient quota. Linux
-x86-64 binaries are available from successful [rozectl workflow runs](https://github.com/roze-team/roze/actions/workflows/rozectl.yml).
+this build. Set `ROZECTL_BUILD_DIR` to a volume with sufficient quota. Linux and
+Windows x86-64 binaries are available from [rozectl workflow runs](https://github.com/roze-team/roze/actions/workflows/rozectl.yml).
 See the [installation guide](docs/usage/README.md#install-rozectl) for upgrade
 and binary installation commands.
 
