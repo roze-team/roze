@@ -11,7 +11,7 @@ services:
       - --initial-advertise-peer-urls=http://127.0.0.1:2380
       - --initial-cluster=roze-etcd=http://127.0.0.1:2380
     ports:
-      - "2379:2379"
+      - "127.0.0.1:${ROZE_ETCD_PORT:-2379}:2379"
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
       interval: 5s
@@ -22,7 +22,7 @@ services:
     image: hashicorp/consul:1.20
     command: ["agent", "-dev", "-client=0.0.0.0"]
     ports:
-      - "8500:8500"
+      - "127.0.0.1:${ROZE_CONSUL_PORT:-8500}:8500"
     healthcheck:
       test: ["CMD", "consul", "members"]
       interval: 5s
@@ -40,7 +40,7 @@ services:
     depends_on:
       - zookeeper
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -51,12 +51,12 @@ services:
     image: nats:2.10-alpine
     command: ["-js", "-sd", "/data"]
     ports:
-      - "4222:4222"
+      - "127.0.0.1:${ROZE_NATS_PORT:-4222}:4222"
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${ROZE_REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -70,7 +70,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: roze
     ports:
-      - "${ROZE_POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${ROZE_POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d roze"]
       interval: 5s
@@ -83,7 +83,7 @@ services:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: roze
     ports:
-      - "${ROZE_MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${ROZE_MYSQL_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
       interval: 5s
@@ -93,7 +93,7 @@ services:
   mongo:
     image: mongo:7
     ports:
-      - "${ROZE_MONGO_PORT:-27017}:27017"
+      - "127.0.0.1:${ROZE_MONGO_PORT:-27017}:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 5s
@@ -107,7 +107,7 @@ services:
       xpack.security.enabled: "false"
       ES_JAVA_OPTS: "-Xms512m -Xmx512m"
     ports:
-      - "${ROZE_ELASTICSEARCH_PORT:-9200}:9200"
+      - "127.0.0.1:${ROZE_ELASTICSEARCH_PORT:-9200}:9200"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null"]
       interval: 10s
@@ -122,7 +122,7 @@ services:
       OPENSEARCH_INITIAL_ADMIN_PASSWORD: "RozeAdmin123!"
       OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
     ports:
-      - "${ROZE_OPENSEARCH_PORT:-9201}:9200"
+      - "127.0.0.1:${ROZE_OPENSEARCH_PORT:-9201}:9200"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null"]
       interval: 10s
@@ -136,7 +136,7 @@ services:
       MEILI_ENV: development
       MEILI_MASTER_KEY: roze_meili_master_key
     ports:
-      - "${ROZE_MEILISEARCH_PORT:-7700}:7700"
+      - "127.0.0.1:${ROZE_MEILISEARCH_PORT:-7700}:7700"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7700/health >/dev/null"]
       interval: 5s
@@ -144,14 +144,14 @@ services:
       retries: 30
 
   minio:
-    image: minio/minio:RELEASE.2024-06-13T19-44-53Z
+    image: ghcr.io/salk-harnessing-plants-initiative/minio:RELEASE.2025-01-20T14-49-07Z@sha256:ed9be66eb5f2636c18289c34c3b725ddf57815f2777c77b5938543b78a44f144
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - "${ROZE_MINIO_PORT:-9000}:9000"
-      - "${ROZE_MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${ROZE_MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${ROZE_MINIO_CONSOLE_PORT:-9001}:9001"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null"]
       interval: 5s
@@ -159,7 +159,7 @@ services:
       retries: 30
 
   minio-init:
-    image: minio/mc:RELEASE.2024-06-13T19-44-53Z
+    image: ghcr.io/salk-harnessing-plants-initiative/minio-mc:RELEASE.2025-08-13T08-35-41Z@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
     depends_on:
       minio:
         condition: service_healthy

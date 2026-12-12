@@ -89,6 +89,8 @@ Windows 构建机需安装 CMake 与 Visual Studio C++ toolchain；配置完成�
 - `topic`：实际发布 topic；rdkafka 会返回加过 `topic_prefix` 的 topic。
 - `partition`：broker partition，memory broker 固定为 `Some(0)`。
 - `offset`：broker offset，memory broker 使用 topic 内单调递增 offset。
+
+Kafka 手动确认按分区推进提交点。同一分区收到了多个消息时，提交点只推进到已连续结算的消息之后。转发到重试队列或死信队列成功后才确认原消息，转发失败会保留原消息的待处理状态。
 - `timestamp_millis`：框架发布时间。
 
 ## MQ 治理接口
@@ -121,6 +123,9 @@ Windows 构建机需安装 CMake 与 Visual Studio C++ toolchain；配置完成�
 ## NATS JetStream
 
 `roze-nats` 提供真实 JetStream adapter：`NatsJetStream`。
+
+NACK 由 Roze 将消息转发到重试或死信路径。转发成功后，JetStream 确认原消息。
+如果转发失败，原消息保持未确认，可由 JetStream 重新投递。
 
 配置结构：
 
@@ -165,6 +170,26 @@ filter instead of silently reusing it.
 - durable consumer：通过 `jetstream.durable` 配置。
 - 治理：实现 `roze_mq::MqAdmin`，支持 stats、DLQ list/replay/purge/clear。
 - trace：所有 `NatsMessage` 默认携带 UUIDv7 `x-trace-id`。
+
+## RabbitMQ
+
+`roze-rabbitmq::RabbitMq` 实现 `roze_mq::Publisher` 和 `roze_mq::Subscriber`，
+使用持久化 direct exchange 和按 exchange、消费组、topic 隔离的队列。接入时从
+密钥读取 `amqp://` 或 `amqps://` URL，调用 `RabbitMq::connect`，在首次发布前通过
+`declare_topic` 建立消费组绑定。消息按 Roze envelope 编码，发布端等待 broker confirm，
+并报告未路由的消息。
+
+消费者按 `prefetch` 限制未确认消息，并通过 `Delivery::ack` / `Delivery::nack`
+结算。可通过 `dead_letter_exchange` 指向预配置的死信交换机，也可由 RabbitMQ 策略
+配置死信路由。延迟事件可以由 outbox 调度后再发布。
+
+真实 broker 联调从密钥注入 `ROZE_TEST_RABBITMQ_URL`，指向允许创建和删除测试拓扑的
+独立 vhost。测试会为本次运行创建唯一交换机和队列，检查 mandatory publish、broker confirm
+和 ACK/NACK，然后清理拓扑。
+
+```bash
+cargo test -p roze-rabbitmq rabbitmq_confirms_publishes_and_settles_deliveries -- --ignored
+```
 
 ## Outbox Relay
 

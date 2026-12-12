@@ -24,6 +24,7 @@ use roze_config::{
     GovernanceFallbackConfig, RateLimitConfig, SheddingConfig,
 };
 use roze_context::Context;
+use roze_http::body::{self, BodyError};
 use roze_http::rest::{self, HttpResponse, IncomingRequest};
 use roze_jwt::{verify_token, JwtConfig};
 use roze_resilience::{
@@ -38,6 +39,11 @@ use tokio::{
     net::TcpStream,
     sync::Mutex,
 };
+
+mod grpc;
+mod grpc_discovery;
+mod grpc_template;
+mod grpc_upload;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -67,6 +73,8 @@ pub fn record_reload_outcome(outcome: GatewayReloadOutcome) {
 
 struct GatewayRuntime {
     routes: Vec<CompiledRoute>,
+    discovered_grpc_routes: tokio::sync::OnceCell<Vec<CompiledRoute>>,
+    governance: Option<GovernanceConfig>,
     services: HashMap<String, GatewayService>,
     client: reqwest::Client,
     global_timeout: Option<Duration>,
@@ -110,6 +118,7 @@ struct CompiledRoute {
     retry_max_backoff: Duration,
     retry_budget_percent: Option<u32>,
     rewrite: Option<String>,
+    grpc: Option<Arc<grpc::GrpcRoute>>,
     fallback: Option<GatewayFallbackResponse>,
     rate_limit: Option<RateLimitConfig>,
     breaker: Option<BreakerConfig>,
@@ -164,7 +173,7 @@ struct SseBody {
 }
 
 struct SseBodyState {
-    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, rest::BoxError>> + Send>>,
     idle_timeout: Duration,
     idle_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     permit: Option<StreamConnectionPermit>,
@@ -354,8 +363,8 @@ impl Drop for StreamConnectionPermit {
 }
 
 impl SseBody {
-    fn new(
-        stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    fn new<E: std::error::Error + Send + Sync + 'static>(
+        stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
         idle_timeout: Option<Duration>,
         permit: Option<StreamConnectionPermit>,
     ) -> Self {
@@ -364,7 +373,9 @@ impl SseBody {
             (!idle_timeout.is_zero()).then(|| Box::pin(tokio::time::sleep(idle_timeout)));
         Self {
             state: StdMutex::new(SseBodyState {
-                stream: Box::pin(stream),
+                stream: Box::pin(futures_util::StreamExt::map(stream, |item| {
+                    item.map_err(rest::BoxError::new)
+                })),
                 idle_timeout,
                 idle_sleep,
                 permit,
@@ -406,7 +417,7 @@ impl hyper::body::Body for SseBody {
             Poll::Ready(Some(Err(error))) => {
                 state.done = true;
                 state.permit.take();
-                return Poll::Ready(Some(Err(rest::BoxError::new(error))));
+                return Poll::Ready(Some(Err(error)));
             }
             Poll::Ready(None) => {
                 state.done = true;
@@ -507,6 +518,31 @@ impl Drop for GatewaySheddingGuard<'_> {
     }
 }
 
+struct GatewayBreakerGuard<'a> {
+    registry: &'a BreakerRegistry,
+    key: &'a str,
+    permit: Option<BreakerPermit>,
+    config: Option<BreakerConfig>,
+}
+
+impl GatewayBreakerGuard<'_> {
+    fn finish(mut self, success: bool) {
+        finish_breaker(
+            self.registry,
+            self.key,
+            self.permit.take(),
+            self.config,
+            success,
+        );
+    }
+}
+
+impl Drop for GatewayBreakerGuard<'_> {
+    fn drop(&mut self) {
+        cancel_breaker(self.registry, self.key, self.permit, self.config);
+    }
+}
+
 impl tower::Service<IncomingRequest> for GatewayServiceRuntime {
     type Response = HttpResponse;
     type Error = Infallible;
@@ -538,6 +574,15 @@ pub fn build_router_with_registry(
 }
 
 impl GatewayServiceRuntime {
+    /// Resolve configured reflection routes before accepting traffic.
+    pub async fn discover_grpc_routes(&self) -> anyhow::Result<()> {
+        self.current
+            .load_full()
+            .reflected_routes()
+            .await
+            .map(|_| ())
+    }
+
     pub fn reload(
         &self,
         config: GatewayConfig,
@@ -641,11 +686,13 @@ fn build_gateway_runtime(
         .into_iter()
         .map(|service| (service.name.clone(), service))
         .collect();
-    let mut routes = compile_routes(config.routes, governance.as_ref());
-    routes.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
+    let mut routes = compile_routes(config.routes, governance.as_ref())?;
+    routes.sort_by_cached_key(CompiledRoute::sort_key);
 
     let runtime = Arc::new(GatewayRuntime {
         routes,
+        discovered_grpc_routes: tokio::sync::OnceCell::new(),
+        governance,
         services,
         client: previous
             .map(|runtime| runtime.client.clone())
@@ -748,7 +795,46 @@ impl GatewayRuntime {
         let started = Instant::now();
         let method = request.method().clone();
         let path = request.uri().path().to_string();
-        let Some(route) = self.select_route(&request) else {
+        let route = if let Some(route) = self.select_route(&request) {
+            Some(route)
+        } else if self.services.values().any(|service| {
+            service
+                .grpc_discovery_prefix
+                .as_ref()
+                .is_some_and(|prefix| {
+                    path.strip_prefix(prefix.trim_end_matches('/'))
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                })
+        }) {
+            match self.reflected_routes().await {
+                Ok(routes) => {
+                    let method = request.method();
+                    let preflight = request
+                        .headers()
+                        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                        .and_then(|value| Method::from_bytes(value.as_bytes()).ok());
+                    let matched_method = if method == Method::OPTIONS {
+                        preflight.as_ref().unwrap_or(method)
+                    } else {
+                        method
+                    };
+                    find_gateway_route(routes, &request, |route| {
+                        route.method_allowed(matched_method)
+                    })
+                    .or_else(|| select_gateway_route(routes, &request))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "gateway could not discover reflected gRPC routes");
+                    return rest::text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "gRPC route discovery unavailable",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let Some(route) = route else {
             return self.finish_response(
                 None,
                 &method,
@@ -951,11 +1037,16 @@ impl GatewayRuntime {
             None => None,
         };
 
+        let breaker = GatewayBreakerGuard {
+            registry: &self.breakers,
+            key: &key,
+            permit: breaker_permit,
+            config: route.breaker,
+        };
         let shedding_guard = match route.shedding {
             Some(config) => {
                 let config = shedding_config(config);
                 if !self.shedders.allow(key.clone(), config) {
-                    cancel_breaker(&self.breakers, &key, breaker_permit, route.breaker);
                     roze_metrics::record_resilience_decision(
                         "gateway",
                         "gateway",
@@ -992,12 +1083,29 @@ impl GatewayRuntime {
         };
 
         if is_websocket_upgrade(request.headers()) {
+            if route.grpc.is_some() {
+                let response = rest::text_response(
+                    StatusCode::BAD_REQUEST,
+                    "gRPC route does not accept WebSocket upgrades",
+                );
+                breaker.finish(true);
+                if let Some(guard) = shedding_guard {
+                    guard.finish(true);
+                }
+                return self.finish_response(
+                    Some(route),
+                    &method,
+                    "invalid_upgrade",
+                    started,
+                    response,
+                );
+            }
             let result = self
                 .proxy_websocket(&mut request, service, route, &path, &context)
                 .await;
             let success = matches!(&result, Ok(response) if response.status() == StatusCode::SWITCHING_PROTOCOLS)
                 || matches!(&result, Err(UpstreamError::StreamCapacity));
-            finish_breaker(&self.breakers, &key, breaker_permit, route.breaker, success);
+            breaker.finish(success);
             if let Some(guard) = shedding_guard {
                 guard.finish(success);
             }
@@ -1038,11 +1146,34 @@ impl GatewayRuntime {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect::<Vec<_>>();
         let query = request.uri().query().map(str::to_string);
-        let body = match request.into_body().collect().await {
-            Ok(collected) => {
-                let body = collected.to_bytes();
-                if body.len() > self.request_body_limit_bytes {
-                    cancel_breaker(&self.breakers, &key, breaker_permit, route.breaker);
+        let live = route
+            .grpc
+            .as_ref()
+            .is_some_and(|grpc| grpc.is_client_streaming());
+        let mut live_body = None;
+        let body = if live {
+            if hyper::body::Body::size_hint(request.body()).lower()
+                > self.request_body_limit_bytes as u64
+            {
+                return self.finish_response(
+                    Some(route),
+                    &method,
+                    "body_too_large",
+                    started,
+                    rest::text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+                );
+            }
+            live_body = Some(request.into_body());
+            Bytes::new()
+        } else {
+            match tokio::time::timeout(
+                context.remaining_timeout().unwrap_or_default(),
+                body::to_bytes(request.into_body(), self.request_body_limit_bytes),
+            )
+            .await
+            {
+                Ok(Ok(body)) => body,
+                Ok(Err(BodyError::LengthLimitExceeded { .. })) => {
                     return self.finish_response(
                         Some(route),
                         &method,
@@ -1054,27 +1185,38 @@ impl GatewayRuntime {
                         ),
                     );
                 }
-                body
-            }
-            Err(error) => {
-                cancel_breaker(&self.breakers, &key, breaker_permit, route.breaker);
-                return self.finish_response(
-                    Some(route),
-                    &method,
-                    "bad_request_body",
-                    started,
-                    rest::text_response(
-                        StatusCode::BAD_REQUEST,
-                        format!("failed to read request body: {error}"),
-                    ),
-                );
+                Ok(Err(error)) => {
+                    return self.finish_response(
+                        Some(route),
+                        &method,
+                        "bad_request_body",
+                        started,
+                        rest::text_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("failed to read request body: {error}"),
+                        ),
+                    );
+                }
+                Err(_) => {
+                    return self.finish_response(
+                        Some(route),
+                        &method,
+                        "request_body_timeout",
+                        started,
+                        rest::text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
+                    );
+                }
             }
         };
 
         self.dispatch_mirror(route, &method, &path, query.as_deref(), &headers, &body);
 
         let retryable_method = is_idempotent_method(&method);
-        let max_retries = if retryable_method { route.retries } else { 0 };
+        let max_retries = if retryable_method && !live {
+            route.retries
+        } else {
+            0
+        };
         self.retry_budgets.record_call(&retry_key);
         let mut retries = 0usize;
         loop {
@@ -1087,6 +1229,7 @@ impl GatewayRuntime {
                     query: query.as_deref(),
                     headers: &headers,
                     body: body.clone(),
+                    live_body: live_body.take(),
                     context: &context,
                 })
                 .await;
@@ -1144,7 +1287,7 @@ impl GatewayRuntime {
 
             let success = matches!(&result, Ok(response) if !response.status().is_server_error())
                 || matches!(&result, Err(UpstreamError::StreamCapacity));
-            finish_breaker(&self.breakers, &key, breaker_permit, route.breaker, success);
+            breaker.finish(success);
             if let Some(guard) = shedding_guard {
                 guard.finish(success);
             }
@@ -1204,8 +1347,37 @@ impl GatewayRuntime {
 
     async fn send_upstream(
         &self,
-        request: UpstreamRequest<'_>,
+        mut request: UpstreamRequest<'_>,
     ) -> Result<HttpResponse, UpstreamError> {
+        let route = request.route;
+        let target = self
+            .resolve_upstream(request.service, &route.instance_tags, request.context)
+            .await?;
+        if let Some(grpc) = &route.grpc {
+            let live_body = request.live_body.take();
+            let result = grpc.call(&target.base, &request, self, live_body).await;
+            let failed = result
+                .as_ref()
+                .map_or(true, |response| response.status().is_server_error());
+            if failed {
+                self.record_outlier_failure(&target).await;
+            } else if result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success())
+            {
+                self.record_outlier_success(&target).await;
+            }
+            roze_metrics::record_gateway_upstream(
+                route.service.clone(),
+                target.instance_key.clone(),
+                if failed {
+                    "grpc_error"
+                } else {
+                    "grpc_response"
+                },
+            );
+            return result;
+        }
         let UpstreamRequest {
             service,
             route,
@@ -1215,8 +1387,8 @@ impl GatewayRuntime {
             headers,
             body,
             context,
+            ..
         } = request;
-        let target = self.resolve_upstream(service, &route.instance_tags).await?;
         let path = rewrite_path(&route.path, route.rewrite.as_deref(), incoming_path);
         let mut upstream = join_url(&target.base, &path);
         if let Some(query) = query.filter(|query| !query.is_empty()) {
@@ -1343,7 +1515,9 @@ impl GatewayRuntime {
         incoming_path: &str,
         context: &Context,
     ) -> Result<HttpResponse, UpstreamError> {
-        let target = self.resolve_upstream(service, &route.instance_tags).await?;
+        let target = self
+            .resolve_upstream(service, &route.instance_tags, context)
+            .await?;
         let permit = self.try_acquire_stream_connection(route, service, "websocket")?;
         let path = rewrite_path(&route.path, route.rewrite.as_deref(), incoming_path);
         let mut upstream_url = join_url(&target.base, &path);
@@ -1557,6 +1731,7 @@ impl GatewayRuntime {
         &self,
         service: &GatewayService,
         route_tags: &BTreeMap<String, String>,
+        context: &Context,
     ) -> Result<UpstreamTarget, UpstreamError> {
         let registry_name = service
             .registry_name
@@ -1570,11 +1745,18 @@ impl GatewayRuntime {
                     service.name
                 ))
             })?;
-            let instances = registry.discover(name).await.map_err(|error| {
-                UpstreamError::Unavailable(format!(
-                    "failed to discover gateway service '{name}': {error}"
-                ))
-            })?;
+            let timeout = context.remaining_timeout().unwrap_or_default();
+            if timeout.is_zero() {
+                return Err(UpstreamError::Timeout);
+            }
+            let instances = tokio::time::timeout(timeout, registry.discover(name))
+                .await
+                .map_err(|_| UpstreamError::Timeout)?
+                .map_err(|error| {
+                    UpstreamError::Unavailable(format!(
+                        "failed to discover gateway service '{name}': {error}"
+                    ))
+                })?;
             let mut tags = service.instance_tags.clone();
             tags.extend(route_tags.clone());
             let candidates = self
@@ -1810,14 +1992,21 @@ impl GatewayRuntime {
     }
 
     fn select_route(&self, request: &IncomingRequest) -> Option<&CompiledRoute> {
-        let path = request.uri().path();
-        let selection_key = gateway_selection_key(request.headers(), path);
-        let bucket = stable_bucket(&selection_key);
-        self.routes.iter().find(|route| {
-            route.matches_path(path)
-                && route.matches_request(request.headers())
-                && bucket < route.traffic_percent
-        })
+        select_gateway_route(&self.routes, request)
+    }
+
+    async fn reflected_routes(&self) -> anyhow::Result<&[CompiledRoute]> {
+        self.discovered_grpc_routes
+            .get_or_try_init(|| async {
+                grpc_discovery::discover(
+                    &self.services,
+                    self.governance.as_ref(),
+                    self.global_timeout.unwrap_or(DEFAULT_TIMEOUT),
+                )
+                .await
+            })
+            .await
+            .map(Vec::as_slice)
     }
 
     fn dispatch_mirror(
@@ -1912,6 +2101,28 @@ impl GatewayRuntime {
     }
 }
 
+fn select_gateway_route<'a>(
+    routes: &'a [CompiledRoute],
+    request: &IncomingRequest,
+) -> Option<&'a CompiledRoute> {
+    find_gateway_route(routes, request, |_| true)
+}
+
+fn find_gateway_route<'a>(
+    routes: &'a [CompiledRoute],
+    request: &IncomingRequest,
+    filter: impl Fn(&CompiledRoute) -> bool,
+) -> Option<&'a CompiledRoute> {
+    let path = request.uri().path();
+    let bucket = stable_bucket(&gateway_selection_key(request.headers(), path));
+    routes.iter().find(|route| {
+        filter(route)
+            && route.matches_path(path)
+            && route.matches_request(request.headers())
+            && bucket < route.traffic_percent
+    })
+}
+
 #[derive(Debug)]
 enum UpstreamError {
     Timeout,
@@ -1942,6 +2153,7 @@ struct UpstreamRequest<'a> {
     query: Option<&'a str>,
     headers: &'a [(HeaderName, HeaderValue)],
     body: Bytes,
+    live_body: Option<rest::Body>,
     context: &'a Context,
 }
 
@@ -2008,6 +2220,10 @@ pub fn validate_gateway_config(config: &GatewayConfig) -> anyhow::Result<()> {
                 })?;
             }
         }
+        if let Some(prefix) = &service.grpc_discovery_prefix {
+            anyhow::ensure!(prefix.starts_with('/') && !prefix.contains(['{', '}', '?', '#']) && !service.upstream.is_empty(),
+                "gateway service '{}' needs a static upstream and a path prefix for gRPC reflection", service.name);
+        }
     }
     for route in &config.routes {
         anyhow::ensure!(
@@ -2042,6 +2258,10 @@ pub fn validate_gateway_config(config: &GatewayConfig) -> anyhow::Result<()> {
                 route.path,
                 mirror
             );
+        }
+        if route.grpc.is_some() {
+            anyhow::ensure!(route.rewrite.is_none() && route.mirror_service.is_none(),
+                "gateway gRPC route '{}' uses its configured method and cannot configure HTTP rewrite or mirroring", route.path);
         }
         if let Some(maximum) = route.max_stream_connections {
             anyhow::ensure!(
@@ -2090,7 +2310,7 @@ pub fn validate_gateway_config(config: &GatewayConfig) -> anyhow::Result<()> {
 fn compile_routes(
     routes: Vec<GatewayRoute>,
     governance: Option<&GovernanceConfig>,
-) -> Vec<CompiledRoute> {
+) -> anyhow::Result<Vec<CompiledRoute>> {
     routes
         .into_iter()
         .map(|route| {
@@ -2112,7 +2332,14 @@ fn compile_routes(
                 ])
             });
             let retry = policy.as_ref().and_then(|policy| policy.retry);
-            CompiledRoute {
+            let grpc = route
+                .grpc
+                .as_ref()
+                .map(|config| grpc::GrpcRoute::load(config, &path))
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("gateway gRPC route '{}': {error:#}", route.path))?
+                .map(Arc::new);
+            Ok(CompiledRoute {
                 path,
                 service: route.service,
                 methods: parse_methods(&route.methods),
@@ -2146,6 +2373,7 @@ fn compile_routes(
                 }),
                 retry_budget_percent: retry.and_then(|retry| retry.budget_percent),
                 rewrite: route.rewrite,
+                grpc,
                 fallback: route.fallback.or_else(|| {
                     policy
                         .as_ref()
@@ -2192,7 +2420,7 @@ fn compile_routes(
                 instance_tags: route.instance_tags,
                 stream_idle_timeout: route.stream_idle_timeout_ms.map(Duration::from_millis),
                 max_stream_connections: route.max_stream_connections,
-            }
+            })
         })
         .collect()
 }
@@ -2210,7 +2438,21 @@ fn convert_fallback(config: &GovernanceFallbackConfig) -> Option<GatewayFallback
 }
 
 impl CompiledRoute {
+    fn sort_key(&self) -> std::cmp::Reverse<Vec<u8>> {
+        std::cmp::Reverse(self.grpc.as_ref().map_or_else(
+            || {
+                let mut ranks = vec![3; self.path.split('/').filter(|s| !s.is_empty()).count()];
+                ranks.push(0);
+                ranks
+            },
+            |grpc| grpc.specificity(),
+        ))
+    }
+
     fn matches_path(&self, request_path: &str) -> bool {
+        if let Some(grpc) = &self.grpc {
+            return grpc.matches_path(request_path);
+        }
         self.path == "/"
             || request_path == self.path
             || request_path.starts_with(&format!("{}/", self.path))
@@ -3011,6 +3253,33 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn dropping_half_open_probe_allows_the_next_probe() {
+        let registry = BreakerRegistry::new();
+        let config = Some(BreakerConfig {
+            failure_threshold: 1,
+            reset_timeout_ms: 0,
+        });
+        let key = "fixture";
+        finish_breaker(&registry, key, Some(BreakerPermit::Closed), config, false);
+        assert_eq!(
+            registry.allow(key),
+            BreakerDecision::Allow(BreakerPermit::Probe)
+        );
+        let probe = GatewayBreakerGuard {
+            registry: &registry,
+            key,
+            permit: Some(BreakerPermit::Probe),
+            config,
+        };
+        assert_eq!(registry.allow(key), BreakerDecision::Reject);
+        drop(probe);
+        assert_eq!(
+            registry.allow(key),
+            BreakerDecision::Allow(BreakerPermit::Probe)
+        );
+    }
+
     fn gateway_config(upstream: String, method: &str) -> GatewayConfig {
         GatewayConfig {
             listen: None,
@@ -3025,6 +3294,7 @@ mod tests {
                 outlier: None,
                 health_check: None,
                 tls: None,
+                grpc_discovery_prefix: None,
             }],
             routes: vec![GatewayRoute {
                 path: "/catalog".to_string(),
@@ -3044,6 +3314,7 @@ mod tests {
                 retries: Some(1),
                 retry_backoff_ms: Some(0),
                 rewrite: Some("/items".to_string()),
+                grpc: None,
                 fallback: None,
                 rate_limit: None,
                 breaker: None,
@@ -3390,7 +3661,7 @@ mod tests {
                         ready_written = true;
                     }
                 }
-                StatusCode::BAD_GATEWAY => {
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
                     disconnect_observations += 1;
                     disconnected_at.get_or_insert_with(std::time::Instant::now);
                 }
@@ -3452,6 +3723,33 @@ mod tests {
             ca_cert_file: None,
             insecure_skip_verify: false,
         }
+    }
+
+    #[tokio::test]
+    async fn registry_discovery_uses_the_gateway_request_deadline() {
+        // Accept TCP connections at the kernel boundary without serving HTTP responses.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled registry");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let registry = Arc::new(ConsulRegistry::new(&external_registry_config(
+            RegistryKind::Consul,
+            endpoint,
+        )));
+        let mut config = gateway_config(String::new(), "GET");
+        config.services[0].registry_name = Some("catalog".into());
+        config.routes[0].timeout_ms = Some(50);
+        let runtime = build_router_with_registry(config, None, Some(registry));
+        let request = Request::builder()
+            .uri("/catalog")
+            .body(rest::full_body(Bytes::new()))
+            .unwrap();
+
+        let response =
+            tokio::time::timeout(Duration::from_secs(1), runtime.runtime.handle(request))
+                .await
+                .expect("registry discovery exceeded the request deadline");
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     }
 
     #[tokio::test]
@@ -4191,7 +4489,7 @@ mod tests {
         route.retries = None;
         route.retry_backoff_ms = None;
 
-        let compiled = compile_routes(vec![route], Some(&governance));
+        let compiled = compile_routes(vec![route], Some(&governance)).unwrap();
 
         assert_eq!(compiled[0].retries, 3);
         assert_eq!(compiled[0].retry_backoff, Duration::from_millis(10));

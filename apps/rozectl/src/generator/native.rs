@@ -49,6 +49,16 @@ pub struct KubeDeployOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct KubeJobOptions {
+    pub name: String,
+    pub image: String,
+    pub namespace: String,
+    pub schedule: String,
+    pub args: Vec<String>,
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct HelmOptions {
     pub deploy: KubeDeployOptions,
     pub chart_version: String,
@@ -103,6 +113,45 @@ pub fn run_api_plugin(plugin: &str, api: &Path, dir: &Path) -> anyhow::Result<()
     Ok(())
 }
 
+pub fn generate_goctl_sdk(
+    goctl: &Path,
+    language: &str,
+    api: &Path,
+    out: &Path,
+    options: &[&str],
+) -> anyhow::Result<()> {
+    let api = std::path::absolute(api)?;
+    anyhow::ensure!(
+        api.is_file(),
+        "API contract does not exist: {}",
+        api.display()
+    );
+    let plan = super::plan::GenerationPlan::prepare_component(out)?;
+    let executable = if goctl.components().count() > 1 {
+        std::path::absolute(goctl)?
+    } else {
+        goctl.to_path_buf()
+    };
+    let mut command = Command::new(executable);
+    command
+        .current_dir(plan.staged())
+        .args(["api", language, "--api"])
+        .arg(&api)
+        .args(["--dir", "."]);
+    command.args(options);
+    let status = command.status().with_context(|| {
+        format!(
+            "could not start {} for {language} SDK generation",
+            goctl.display()
+        )
+    })?;
+    anyhow::ensure!(
+        status.success(),
+        "goctl {language} SDK generation failed ({status})"
+    );
+    plan.commit()
+}
+
 pub fn write_dockerfile(options: DockerOptions) -> anyhow::Result<()> {
     if let Some(parent) = options
         .out
@@ -133,6 +182,79 @@ pub fn write_kube_deploy(options: KubeDeployOptions) -> anyhow::Result<()> {
         render_kube_deploy(&options, env_file_entries.as_deref()),
     )
     .with_context(|| format!("failed to write {}", options.out.display()))
+}
+
+pub fn write_kube_job(options: KubeJobOptions) -> anyhow::Result<()> {
+    validate_image_digest(&options.image)?;
+    validate_kube_dns_label("--name", &options.name)?;
+    validate_kube_dns_label("--namespace", &options.namespace)?;
+    anyhow::ensure!(
+        options.name.len() <= 52,
+        "Kubernetes CronJob names must be at most 52 characters"
+    );
+    anyhow::ensure!(
+        !options.schedule.trim().is_empty(),
+        "--schedule must not be empty"
+    );
+    let name = &options.name;
+    let namespace = &options.namespace;
+    let image = serde_json::to_string(&options.image)?;
+    let schedule = serde_json::to_string(&options.schedule)?;
+    let args = if options.args.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "            args: {}\n",
+            serde_json::to_string(&options.args)?
+        )
+    };
+    let manifest = format!(
+        r#"apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {name}
+  namespace: {namespace}
+spec:
+  schedule: {schedule}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: {name}
+            image: {image}
+{args}            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: tmp
+            emptyDir: {{}}
+"#
+    );
+    if let Some(parent) = options
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&options.out, manifest)
+        .with_context(|| format!("failed to write {}", options.out.display()))
 }
 
 pub fn write_helm_chart(options: HelmOptions) -> anyhow::Result<()> {
@@ -241,6 +363,88 @@ pub fn generate_rpc_from_proto(
     })
 }
 
+pub fn generate_rpc_client_from_proto(
+    proto: &Path,
+    proto_paths: &[PathBuf],
+    out: &Path,
+    mode: GenerateMode,
+) -> anyhow::Result<()> {
+    let stem = proto
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .context("Protobuf file must have a UTF-8 file name")?;
+    let package = format!("{}-client", super::to_snake_case(stem).replace('_', "-"));
+    anyhow::ensure!(
+        package.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && package
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-'),
+        "Protobuf base name must form a valid Cargo package name: {package}"
+    );
+    let proto = std::path::absolute(proto)?;
+    let mut includes = vec![proto
+        .parent()
+        .context("missing Protobuf source directory")?
+        .to_path_buf()];
+    for path in proto_paths {
+        includes.push(std::path::absolute(path)?);
+    }
+    let descriptors = protox::compile([&proto], &includes)
+        .with_context(|| format!("failed to compile Protobuf source {}", proto.display()))?;
+
+    let plan = super::plan::GenerationPlan::prepare(out, mode)?;
+    let staged = plan.staged();
+    let generated = staged.join("src/rozectl_proto");
+    let index = ".rozectl-modules.rs";
+    let existing_project = generated.join(index).is_file();
+    if !existing_project && fs::read_dir(staged)?.next().is_some() {
+        bail!(
+            "{} is not a rozectl RPC client project; use an empty output directory",
+            out.display()
+        );
+    }
+    fs::create_dir_all(&generated)?;
+    for file in fs::read_dir(&generated)? {
+        let file = file?;
+        if file.file_type()?.is_file() && file.path().extension().is_some_and(|ext| ext == "rs") {
+            fs::remove_file(file.path())?;
+        }
+    }
+    tonic_prost_build::configure()
+        .build_server(false)
+        .emit_rerun_if_changed(false)
+        .out_dir(&generated)
+        .include_file(index)
+        .compile_fds(descriptors)
+        .with_context(|| format!("failed to generate clients from {}", proto.display()))?;
+
+    if !existing_project {
+        fs::write(
+            staged.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "{package}"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+prost = "0.14"
+prost-types = "0.14"
+tonic = {{ version = "0.14.6", default-features = false, features = ["transport", "codegen"] }}
+tonic-prost = "0.14.6"
+"#
+            ),
+        )?;
+        fs::write(
+            staged.join("src/lib.rs"),
+            "pub mod proto {\n    include!(\"rozectl_proto/.rozectl-modules.rs\");\n}\n",
+        )?;
+    }
+    plan.commit()
+}
+
 fn render_dockerfile(options: &DockerOptions) -> String {
     let binary = &options.binary;
     format!(
@@ -257,8 +461,8 @@ LABEL org.opencontainers.image.title="{binary}" \
 ENV TZ={timezone} \
     ROZE_CONFIG_PATH=/etc/roze/config.yaml
 WORKDIR /app
-RUN groupadd --system roze \
-    && useradd --system --gid roze --home-dir /app --shell /usr/sbin/nologin roze \
+RUN groupadd --system --gid 10001 roze \
+    && useradd --system --gid roze --uid 10001 --home-dir /app --shell /usr/sbin/nologin roze \
     && chown -R roze:roze /app
 COPY --from=builder --chown=roze:roze /app/target/release/{binary} /usr/local/bin/{binary}
 EXPOSE {port}
@@ -286,6 +490,14 @@ fn render_kube_deploy(
     let tls_volume_mount = render_kube_tls_volume_mount(options);
     let tls_volume = render_kube_tls_volume(options);
     let image_pull_secrets = render_kube_image_pull_secrets(options);
+    let low_port_sysctl = if (1..1024).contains(&options.port) {
+        format!(
+            "        sysctls:\n        - name: net.ipv4.ip_unprivileged_port_start\n          value: \"{}\"\n",
+            options.port
+        )
+    } else {
+        String::new()
+    };
     let env_config_checksum = env_file_entries
         .map(render_env_entries_checksum_annotation)
         .unwrap_or_default();
@@ -328,7 +540,7 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      topologySpreadConstraints:
+{low_port_sysctl}      topologySpreadConstraints:
       - maxSkew: 1
         topologyKey: kubernetes.io/hostname
         whenUnsatisfiable: ScheduleAnyway
@@ -732,6 +944,11 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- if and (gt (int .Values.service.port) 0) (lt (int .Values.service.port) 1024) }}
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: {{ .Values.service.port | quote }}
+      {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -1914,13 +2131,89 @@ mod tests {
         });
         assert!(rendered.contains("FROM rust:1-bookworm AS builder"));
         assert!(rendered.contains("LABEL org.opencontainers.image.title=\"user\""));
-        assert!(rendered.contains("useradd --system --gid roze"));
+        assert!(rendered.contains("groupadd --system --gid 10001 roze"));
+        assert!(rendered.contains("useradd --system --gid roze --uid 10001"));
         assert!(rendered.contains("COPY --from=builder --chown=roze:roze"));
         assert!(rendered.contains("EXPOSE 8080"));
         assert!(rendered.contains("USER roze:roze"));
         assert!(rendered.contains("ROZE_CONFIG_PATH=/etc/roze/config.yaml"));
         assert!(!rendered.contains("COPY --chown=roze:roze config.yaml"));
         assert!(rendered.contains("CMD [\"/usr/local/bin/user\"]"));
+    }
+
+    #[test]
+    fn client_only_protoc_keeps_imports_multiple_services_and_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let imports = temp.path().join("imports");
+        fs::create_dir(&imports).unwrap();
+        fs::write(
+            imports.join("common.proto"),
+            r#"syntax = "proto3"; package common; message Item { string name = 1; }"#,
+        )
+        .unwrap();
+        let proto = temp.path().join("catalog.proto");
+        fs::write(
+            &proto,
+            r#"
+syntax = "proto3";
+package catalog.v1;
+import "common.proto";
+service Catalog { rpc Watch(common.Item) returns (stream common.Item); }
+service Inventory { rpc Put(stream common.Item) returns (common.Item); }
+"#,
+        )
+        .unwrap();
+        let out = temp.path().join("generated");
+        generate_rpc_client_from_proto(&proto, &[imports.clone()], &out, GenerateMode::Create)
+            .unwrap();
+        let files = out.join("src/rozectl_proto");
+        let types = fs::read_to_string(files.join("catalog.v1.rs")).unwrap();
+        assert!(types.contains("CatalogClient"));
+        assert!(types.contains("InventoryClient"));
+        assert!(types.contains("server_streaming"));
+        assert!(types.contains("client_streaming"));
+        assert!(!types.contains("CatalogServer"));
+        assert!(files.join("common.rs").is_file());
+        assert!(!out.join("src/main.rs").exists());
+
+        let custom_lib = out.join("src/lib.rs");
+        let custom = "// Application-owned\npub mod proto { include!(\"rozectl_proto/.rozectl-modules.rs\"); }\n";
+        fs::write(&custom_lib, custom).unwrap();
+        fs::write(&proto, "not a protobuf file").unwrap();
+        assert!(
+            generate_rpc_client_from_proto(&proto, &[imports], &out, GenerateMode::Update).is_err()
+        );
+        assert_eq!(fs::read_to_string(custom_lib).unwrap(), custom);
+        assert_eq!(
+            fs::read_to_string(files.join("catalog.v1.rs")).unwrap(),
+            types
+        );
+    }
+
+    #[test]
+    fn cronjob_generator_uses_the_container_security_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("manifests/cronjob.yaml");
+        write_kube_job(KubeJobOptions {
+            name: "reconcile".into(),
+            image: immutable_image("reconcile"),
+            namespace: "jobs".into(),
+            schedule: "0 * * * *".into(),
+            args: vec!["--mode=batch".into()],
+            out: out.clone(),
+        })
+        .unwrap();
+        let job = fs::read_to_string(out).unwrap();
+        for expected in [
+            "kind: CronJob",
+            "schedule: \"0 * * * *\"",
+            "runAsUser: 10001",
+            "readOnlyRootFilesystem: true",
+            "mountPath: /tmp",
+            "args: [\"--mode=batch\"]",
+        ] {
+            assert!(job.contains(expected), "{job}");
+        }
     }
 
     #[test]
@@ -1973,6 +2266,7 @@ mod tests {
         assert!(rendered.contains("allowPrivilegeEscalation: false"));
         assert!(rendered.contains("readOnlyRootFilesystem: true"));
         assert!(rendered.contains("type: RuntimeDefault"));
+        assert!(!rendered.contains("ip_unprivileged_port_start"));
         assert!(rendered.contains("- ALL"));
         assert!(rendered.contains("type: RollingUpdate"));
         assert!(rendered.contains("maxUnavailable: 0"));

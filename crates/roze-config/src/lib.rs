@@ -416,6 +416,8 @@ pub struct GatewayService {
     pub health_check: Option<GatewayHealthCheckConfig>,
     #[serde(default)]
     pub tls: Option<GatewayUpstreamTlsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_discovery_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,6 +490,8 @@ pub struct GatewayRoute {
     pub retry_backoff_ms: Option<u64>,
     #[serde(default)]
     pub rewrite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GatewayGrpcRouteConfig>,
     #[serde(default)]
     pub fallback: Option<GatewayFallbackResponse>,
     #[serde(default)]
@@ -496,6 +500,13 @@ pub struct GatewayRoute {
     pub breaker: Option<BreakerConfig>,
     #[serde(default)]
     pub shedding: Option<SheddingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayGrpcRouteConfig {
+    pub descriptor_set: PathBuf,
+    /// Fully qualified Protobuf service and method, such as `orders.v1.OrderService.Get`.
+    pub method: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

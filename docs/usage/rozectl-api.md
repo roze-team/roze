@@ -168,6 +168,12 @@ cargo run -p rozectl -- api generate example/user.api \
 - RPC `src/logic/<method>.rs`
 - `config.yaml`
 
+Regeneration keeps the project root, Git metadata, build cache, and files
+outside the generated changes in place. If a path that would be changed has
+been edited since staging began, generation rolls back its applied changes.
+Only one generation can update a project at a time. If rollback itself fails,
+the error gives the path to the retained recovery files.
+
 The current REST layout uses directory modules such as `src/config/mod.rs`,
 `src/types/mod.rs`, `src/openapi/mod.rs`, and `src/middleware/mod.rs`. Once an
 older project is migrated, do not keep the former flat files as compatibility
@@ -905,7 +911,11 @@ New generated REST, RPC, and stream worker entrypoints run under
 tasks mark the shared `HealthRegistry` as draining, so REST `/readyz` stops
 reporting ready while the process exits through the unified shutdown path.
 Generated stream consumers listen to the same shutdown signal and stop worker
-tasks before returning.
+tasks before returning. The generated stream scaffold reports unexpected
+worker exits, dropped deliveries, and broker settlement failures to
+`ServiceGroup`.
+If a readiness hook fails or startup times out, the service group signals
+shutdown and runs the bounded stop hooks, then waits for the service tasks.
 
 REST and RPC projects preserve `src/application.rs` and call its
 `register_services` hook before starting generated servers. Register
@@ -1689,6 +1699,24 @@ contracts consistent across services.
 The generated service also serves the document at `/openapi.json`, including
 route-scoped prefixes.
 
+Go-zero-compatible `@doc` blocks declare documented response codes and descriptions.
+Both the exported OpenAPI file and `/openapi.json` read these annotations.
+`respCode` selects the response schema's status and `responses` adds status
+descriptions. These annotations describe the HTTP contract. Handlers determine
+the status they send at runtime.
+
+```text
+@doc (
+    summary: "Create an order"
+    respCode: "201"
+    responses: "201-Order created<br>409-Order already exists"
+)
+post /orders (CreateOrderReq) returns (OrderResp)
+```
+
+Block comments (`/* ... */`) are supported alongside `//` comments. Parse
+errors retain the input's line count across block comments.
+
 ## Service document generation
 
 Generate an AI- and team-readable service summary from a `.api` contract:
@@ -1703,6 +1731,31 @@ generated-file ownership rules, common generation/diff commands, and AI editing
 notes. Existing files are not overwritten unless `--force` is passed.
 `AI_CONTEXT.md` is a shorter agent handoff document focused on ownership
 boundaries, safe edit areas, generated files, and the regenerate workflow.
+
+## Mobile SDK generation from go-zero API contracts
+
+`rozectl api client mobile` runs the installed goctl generator for Kotlin,
+Java, or Dart and commits the generated directory after the process succeeds. Use a
+go-zero `.api` contract and supply `--goctl` to select a specific executable.
+The Kotlin generator reads `Title` and `Desc` from the contract's `info` block.
+The Dart generator uses the Dart SDK on `PATH` to format its output.
+
+```bash
+rozectl api client mobile kotlin orders.api --out clients/kotlin --package com.example.orders
+rozectl api client mobile java orders.api --out clients/java
+rozectl api client mobile dart orders.api --out clients/dart --hostname api.example.com
+```
+
+Swift generation uses the Roze API parser and creates a Swift Package for iOS 15+
+and macOS 12+. Add the generated directory as a local package in Xcode.
+The library exposes typed request and response models and an async `APIClient`.
+Initialize the client with a base URL and supply auth through its default or per-request
+headers. Generated WebSocket methods return a started `URLSessionWebSocketTask`.
+
+```bash
+rozectl api client mobile swift orders.api --out clients/swift --package OrdersSDK
+swift build --package-path clients/swift
+```
 
 ## RPC proto generation
 
@@ -1727,6 +1780,19 @@ src/svc/mod.rs
 
 `proto/service.proto` is the normalized build input used by the generated Rust
 project.
+
+Use the client-only mode for a library of Protobuf types and tonic client
+stubs. It compiles `.proto` files in-process, accepts repeatable `-I`
+directories for imports, and supports multiple services and streaming methods.
+
+```bash
+rozectl rpc protoc orders.proto --client-only -I shared/protos --out clients/orders
+rozectl rpc protoc orders.proto --client-only -I shared/protos --out clients/orders --update
+```
+
+The library exports Protobuf packages under `proto`. Keep application code in
+`src/lib.rs` or other modules. Regeneration owns `src/rozectl_proto/` and
+preserves the existing manifest and library entry point.
 
 When `src/model` already exists, `rpc generate --update` and
 `rpc protoc --update` restore the generated `mod model;` declaration after
@@ -2760,6 +2826,19 @@ by `--binary`.
 `rozectl kube deploy` writes a manifest with Deployment, Service, HPA, and
 standard liveness/readiness/startup probes. The default output path is
 `deploy/kubernetes.yaml`.
+
+Deployment and Helm templates configure `net.ipv4.ip_unprivileged_port_start`
+for ports from 1 to 1023 so the non-root process can bind its configured port.
+
+Use `rozectl kube job` for a scheduled container workload. It produces a
+`batch/v1` CronJob with a read-only root filesystem, a writable `/tmp`, and
+the same non-root UID and GID as the Roze Dockerfile.
+
+```bash
+rozectl kube job --name order-cleanup --schedule '0 * * * *' \
+  --image registry.example.com/order-cleanup@sha256:<64-hex-digest> \
+  --out deploy/order-cleanup.yaml
+```
 
 ```bash
 rozectl kube deploy \

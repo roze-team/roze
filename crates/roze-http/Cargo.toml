@@ -16,7 +16,7 @@ futures-util = { workspace = true, features = ["sink"] }
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["server-auto"] }
 ipnet.workspace = true
 matchit.workspace = true
 maud = { workspace = true, optional = true }

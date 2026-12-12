@@ -21,6 +21,9 @@ use tokio::{
 use crate::balance::{self, AttemptLease, Balancer, EwmaP2cBalancer};
 use roze_config::{RegistryConfig, RegistryKind, RpcClientEtcdConfig, ServiceConfig};
 
+mod kubernetes;
+pub(crate) use kubernetes::KubernetesRegistry;
+
 pub type RegistryWatchFuture<'a> = Pin<
     Box<
         dyn Future<Output = anyhow::Result<mpsc::UnboundedReceiver<Vec<ServiceInstance>>>>

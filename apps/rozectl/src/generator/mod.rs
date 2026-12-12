@@ -1154,7 +1154,7 @@ async fn main() -> anyhow::Result<()> {
     let config = config::load(config_path())?;
     let _tracing_guard = roze_log::init_tracing_with_logging(&config.logging)?;
     let kafka = roze_kafka::build_runtime(&config.kafka).await?;
-    tracing::info!(event = roze_log::events::SERVICE_CONFIG_LOADED, service = %config.name, protocol = "stream", provider = %kafka.provider, group = %config.stream.consumer_group, topics = config.stream.topics.len(), "service configuration loaded");
+    tracing::info!(event = roze_log::events::SERVICE_CONFIG_LOADED, service = %config.name, protocol = "stream", profile = ?config.profile, provider = %kafka.provider, group = %config.stream.consumer_group, topics = config.stream.topics.len(), "service configuration loaded");
     let service_name = config.name.clone();
     let stream_config = config.stream.clone();
     let subscriber = kafka.subscriber;
@@ -1259,7 +1259,7 @@ fn render_stream_producer(spec: &ApiSpec) -> String {
 fn render_stream_consumer(spec: &ApiSpec) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "use roze_mq::{Delivery, Subscriber};\nuse roze_shutdown::ShutdownListener;\n\nuse crate::stream::envelope::*;\nuse crate::types::*;\n\npub async fn run<S>(subscriber: &S, config: &crate::config::StreamConfig, shutdown: ShutdownListener) -> anyhow::Result<()>\nwhere\n    S: Subscriber + ?Sized,\n{\n    tracing::info!(event = \"stream.subscriptions.starting\", protocol = \"stream\", group = %config.consumer_group, topics = config.topics.len(), \"subscribing stream topics\");\n    let mut workers = Vec::new();\n    for binding in BINDINGS {\n        let mut rx = subscriber.subscribe(binding.topic).await?;\n        let topic = binding.topic;\n        tracing::info!(event = \"stream.subscription.ready\", protocol = \"stream\", topic = %topic, \"stream subscription ready\");\n        let worker_shutdown = shutdown.clone();\n        workers.push(tokio::spawn(async move {\n            loop {\n                tokio::select! {\n                    _ = worker_shutdown.clone().wait() => {\n                        tracing::info!(event = \"stream.worker.stopping\", protocol = \"stream\", topic = %topic, \"stream worker stopping\");\n                        break;\n                    },\n                    received = rx.recv() => {\n                        match received {\n                            Ok(delivery) => {\n                                if let Err(error) = dispatch(&delivery).await {\n                                    tracing::error!(event = \"stream.message.failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"stream message failed\");\n                                    if let Err(error) = delivery.nack().await {\n                                        tracing::error!(event = \"stream.message.nack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to nack stream message\");\n                                    } else {\n                                        tracing::warn!(event = \"stream.message.nacked\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message nacked\");\n                                    }\n                                } else if let Err(error) = delivery.ack().await {\n                                    tracing::error!(event = \"stream.message.ack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to ack stream message\");\n                                } else {\n                                    tracing::info!(event = \"stream.message.completed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message completed\");\n                                }\n                            }\n                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {\n                                tracing::warn!(event = \"stream.receiver.lagged\", protocol = \"stream\", topic = %topic, skipped, \"stream receiver lagged\");\n                            }\n                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,\n                        }\n                    }\n                }\n            }\n        }));\n    }\n\n    shutdown.wait().await;\n    tracing::info!(event = \"stream.shutdown.requested\", protocol = \"stream\", workers = workers.len(), \"stream shutdown requested\");\n    for worker in workers {\n        worker.await?;\n    }\n    tracing::info!(event = \"stream.workers.stopped\", protocol = \"stream\", \"stream workers stopped\");\n    Ok(())\n}\n\nasync fn dispatch(delivery: &Delivery) -> anyhow::Result<()> {\n    match delivery.message().topic.as_str() {\n",
+        "use roze_mq::{Delivery, Subscriber};\nuse roze_shutdown::ShutdownListener;\n\nuse crate::stream::envelope::*;\nuse crate::types::*;\n\npub async fn run<S>(subscriber: &S, config: &crate::config::StreamConfig, shutdown: ShutdownListener) -> anyhow::Result<()>\nwhere\n    S: Subscriber + ?Sized,\n{\n    tracing::info!(event = \"stream.subscriptions.starting\", protocol = \"stream\", group = %config.consumer_group, topics = config.topics.len(), \"subscribing stream topics\");\n    let mut workers = tokio::task::JoinSet::new();\n    for binding in BINDINGS {\n        let mut rx = subscriber.subscribe(binding.topic).await?;\n        let topic = binding.topic;\n        tracing::info!(event = \"stream.subscription.ready\", protocol = \"stream\", topic = %topic, \"stream subscription ready\");\n        let worker_shutdown = shutdown.clone();\n        workers.spawn(async move {\n            loop {\n                tokio::select! {\n                    _ = worker_shutdown.clone().wait() => {\n                        tracing::info!(event = \"stream.worker.stopping\", protocol = \"stream\", topic = %topic, \"stream worker stopping\");\n                        break;\n                    },\n                    received = rx.recv() => {\n                        match received {\n                            Ok(delivery) => {\n                                if let Err(error) = dispatch(&delivery).await {\n                                    tracing::error!(event = \"stream.message.failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"stream message failed\");\n                                    if let Err(error) = delivery.nack().await {\n                                        tracing::error!(event = \"stream.message.nack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to nack stream message\");\n                                    } else {\n                                        tracing::warn!(event = \"stream.message.nacked\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message nacked\");\n                                    }\n                                } else if let Err(error) = delivery.ack().await {\n                                    tracing::error!(event = \"stream.message.ack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to ack stream message\");\n                                } else {\n                                    tracing::info!(event = \"stream.message.completed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message completed\");\n                                }\n                            }\n                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {\n                                tracing::warn!(event = \"stream.receiver.lagged\", protocol = \"stream\", topic = %topic, skipped, \"stream receiver lagged\");\n                                anyhow::bail!(\"stream worker for {topic} missed {skipped} deliveries\");\n                            }\n                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,\n                        }\n                    }\n                }\n            }\n            Ok::<_, anyhow::Error>(topic)\n        });\n    }\n\n    tokio::select! {\n        biased;\n        _ = shutdown.clone().wait() => {},\n        exited = workers.join_next(), if !workers.is_empty() => {\n            match exited {\n                Some(Ok(Ok(topic))) => anyhow::bail!(\"stream worker for {topic} exited before shutdown\"),\n                Some(Ok(Err(error))) => return Err(error),\n                Some(Err(error)) => return Err(error.into()),\n                None => {}\n            }\n        }\n    }\n    tracing::info!(event = \"stream.shutdown.requested\", protocol = \"stream\", workers = workers.len(), \"stream shutdown requested\");\n    while let Some(worker) = workers.join_next().await {\n        worker??;\n    }\n    tracing::info!(event = \"stream.workers.stopped\", protocol = \"stream\", \"stream workers stopped\");\n    Ok(())\n}\n\nasync fn dispatch(delivery: &Delivery) -> anyhow::Result<()> {\n    match delivery.message().topic.as_str() {\n",
     );
     out = out.replace(
         "use roze_shutdown::ShutdownListener;\n",
@@ -1279,7 +1279,7 @@ fn render_stream_consumer(spec: &ApiSpec) -> String {
     );
     out = out.replace(
         "if let Err(error) = delivery.nack().await {\n                                        tracing::error!(event = \"stream.message.nack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to nack stream message\");",
-        "if delivery.nack().await.is_err() {\n                                        tracing::error!(event = \"stream.message.nack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), error_kind = \"broker\", request_id = %request_id, trace_id = %trace_id, \"failed to nack stream message\");",
+        "if delivery.nack().await.is_err() {\n                                        tracing::error!(event = \"stream.message.nack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), error_kind = \"broker\", request_id = %request_id, trace_id = %trace_id, \"failed to nack stream message\");\n                                        anyhow::bail!(\"failed to nack stream message for {topic}\");",
     );
     out = out.replace(
         "tracing::warn!(event = \"stream.message.nacked\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message nacked\");",
@@ -1287,7 +1287,7 @@ fn render_stream_consumer(spec: &ApiSpec) -> String {
     );
     out = out.replace(
         "} else if let Err(error) = delivery.ack().await {\n                                    tracing::error!(event = \"stream.message.ack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), ?error, \"failed to ack stream message\");",
-        "} else if delivery.ack().await.is_err() {\n                                    tracing::error!(event = \"stream.message.ack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), error_kind = \"broker\", request_id = %request_id, trace_id = %trace_id, \"failed to ack stream message\");",
+        "} else if delivery.ack().await.is_err() {\n                                    tracing::error!(event = \"stream.message.ack_failed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), error_kind = \"broker\", request_id = %request_id, trace_id = %trace_id, \"failed to ack stream message\");\n                                    anyhow::bail!(\"failed to ack stream message for {topic}\");",
     );
     out = out.replace(
         "tracing::info!(event = \"stream.message.completed\", protocol = \"stream\", topic = %topic, message_id = %delivery.message().debug_id(), \"stream message completed\");",
@@ -2795,39 +2795,52 @@ fn openapi_operation(spec: &ApiSpec, route: &crate::parser::RestRoute) -> serde_
         );
     }
 
+    let status = route.responses.status();
+    let description = route.responses.description();
+    let success = if !route.documents_response_body() {
+        serde_json::json!({ "description": description })
+    } else if route.maud {
+        serde_json::json!({
+            "description": description,
+            "content": {
+                "text/html": {
+                    "schema": { "type": "string" }
+                }
+            }
+        })
+    } else {
+        serde_json::json!({
+            "description": description,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["code", "msg", "data"],
+                        "properties": {
+                            "code": { "type": "integer", "format": "int32", "enum": [0] },
+                            "msg": { "type": "string" },
+                            "data": { "$ref": format!("#/components/schemas/{}", route.response) }
+                        }
+                    }
+                }
+            }
+        })
+    };
+    let mut responses: serde_json::Map<_, _> = route
+        .responses
+        .descriptions
+        .iter()
+        .map(|(code, description)| {
+            (
+                code.to_string(),
+                serde_json::json!({ "description": description }),
+            )
+        })
+        .collect();
+    responses.insert(status.to_string(), success);
     operation.insert(
         "responses".to_string(),
-        if route.maud {
-            serde_json::json!({
-                "200": {
-                    "description": "OK",
-                    "content": {
-                        "text/html": {
-                            "schema": { "type": "string" }
-                        }
-                    }
-                }
-            })
-        } else {
-            serde_json::json!({
-                "200": {
-                    "description": "OK",
-                    "content": {
-                        "application/json": {
-                            "schema": {
-                                "type": "object",
-                                "required": ["code", "msg", "data"],
-                                "properties": {
-                                    "code": { "type": "integer", "format": "int32", "enum": [0] },
-                                    "msg": { "type": "string" },
-                                    "data": { "$ref": format!("#/components/schemas/{}", route.response) }
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-        },
+        serde_json::Value::Object(responses),
     );
 
     serde_json::Value::Object(operation)
@@ -3357,6 +3370,13 @@ pub fn write_js_client(api: &Path, out: &Path) -> anyhow::Result<()> {
     }
     fs::write(out, client::render_js_client(&spec))
         .with_context(|| format!("failed to write {}", out.display()))
+}
+
+pub fn write_swift_client(api: &Path, out: &Path, package: Option<&str>) -> anyhow::Result<()> {
+    let source = read_api_source(api)?;
+    let spec = crate::parser::parse_api(&source)?;
+    validate_project_kind(&spec, ProjectKind::Rest)?;
+    client::swift::write(&spec, out, package)
 }
 
 fn api_generate_handler(command: GeneratorCommand) -> anyhow::Result<()> {
@@ -4933,6 +4953,8 @@ fn read_api_source_inner(
     }
     let source = fs::read_to_string(&absolute)
         .with_context(|| format!("failed to read {}", absolute.display()))?;
+    let source = crate::parser::strip_api_comments(&source)
+        .with_context(|| format!("failed to parse comments in {}", absolute.display()))?;
     if !include_pure_rpc && source_is_pure_rpc_contract(&source) {
         return Ok(String::new());
     }
@@ -4949,7 +4971,7 @@ fn read_api_source_inner(
             out.push('\n');
         } else if is_import_block_start(line) {
             for import_raw in lines.by_ref() {
-                let import_line = strip_inline_comment(import_raw).trim();
+                let import_line = import_raw.trim();
                 if import_line == ")" {
                     break;
                 }
@@ -5134,6 +5156,8 @@ fn collect_api_rpc_client_bindings(
     }
     let source = fs::read_to_string(&absolute)
         .with_context(|| format!("failed to read {}", absolute.display()))?;
+    let source = crate::parser::strip_api_comments(&source)
+        .with_context(|| format!("failed to parse comments in {}", absolute.display()))?;
     if !root && source_is_pure_rpc_contract(&source) {
         bindings.insert(rpc_client_binding_for_import(path, &absolute)?);
         return Ok(());
@@ -5149,7 +5173,7 @@ fn collect_api_rpc_client_bindings(
             collect_api_rpc_client_bindings(&base.join(import), false, seen, bindings)?;
         } else if is_import_block_start(line) {
             for import_raw in lines.by_ref() {
-                let import_line = strip_inline_comment(import_raw).trim();
+                let import_line = import_raw.trim();
                 if import_line == ")" {
                     break;
                 }
@@ -5228,10 +5252,6 @@ fn is_import_block_start(line: &str) -> bool {
 fn parse_import_path(line: &str) -> Option<&str> {
     let rest = line.trim();
     rest.strip_prefix('"')?.strip_suffix('"')
-}
-
-fn strip_inline_comment(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(left, _)| left)
 }
 
 fn cargo_config() -> &'static str {
@@ -14517,6 +14537,43 @@ fn main() {
     }
 
     #[test]
+    fn documents_goctl_response_annotations_in_both_openapi_outputs() {
+        let spec = crate::parser::parse_api(
+            r#"
+/* A block comment before the service. */
+service orders {
+    @doc (
+        summary: "Create at https://example.com/orders"
+        respCode: "201" /* comment after a value */
+        responses: "201-Order created<br>409-Already exists"
+    )
+    post /orders returns (Order)
+    @doc (
+        respCode: "204"
+    )
+    delete /orders
+}
+type Order {
+    id: u64
+}
+"#,
+        )
+        .unwrap();
+        let document = openapi_document(&spec);
+        let create = &document["paths"]["/orders"]["post"];
+        assert_eq!(create["summary"], "Create at https://example.com/orders");
+        assert_eq!(create["responses"]["201"]["description"], "Order created");
+        assert!(create["responses"]["201"]["content"].is_object());
+        assert!(create["responses"]["200"].is_null());
+        assert_eq!(create["responses"]["409"]["description"], "Already exists");
+        assert!(document["paths"]["/orders"]["delete"]["responses"]["204"]["content"].is_null());
+        let rendered = rest::render_openapi(&spec);
+        assert!(rendered.contains(".response_with_schema(\"201\", \"Order created\""));
+        assert!(rendered.contains(".empty_response(\"409\", \"Already exists\")"));
+        assert!(rendered.contains(".empty_response(\"204\", \"Response\")"));
+    }
+
+    #[test]
     fn openapi_document_contains_parameters_bodies_and_schemas() {
         let spec = parse_api(
             r#"
@@ -19259,6 +19316,7 @@ tonic = "0.14.6"
         let route = crate::parser::RestRoute {
             handler: None,
             doc: None,
+            responses: Default::default(),
             websocket: false,
             maud: false,
             middlewares: Vec::new(),

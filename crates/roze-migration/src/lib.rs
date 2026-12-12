@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use sqlx::{mysql::MySqlPool, postgres::PgPool, sqlite::SqlitePool, AssertSqlSafe};
+use sqlx::{
+    mysql::MySqlPool, pool::PoolConnection, postgres::PgPool, sqlite::SqlitePool, Acquire,
+    AssertSqlSafe, MySql, MySqlConnection,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SqlMigration {
@@ -229,13 +232,143 @@ impl_plan_executor!(
     "INSERT INTO roze_migrations (version, name) VALUES ($1, $2)",
     "DELETE FROM roze_migrations WHERE version = $1"
 );
-impl_plan_executor!(
-    execute_mysql_plan,
-    ensure_mysql_ledger,
-    MySqlPool,
-    "INSERT INTO roze_migrations (version, name) VALUES (?, ?)",
-    "DELETE FROM roze_migrations WHERE version = ?"
-);
+/// Result of checking the database after an interrupted MySQL migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MysqlMigrationResolution {
+    SqlApplied,
+    SqlNotApplied,
+}
+
+type MysqlPendingStep = (i64, String, String, String);
+
+fn mysql_step_identity(step: &MigrationStep) -> MysqlPendingStep {
+    let direction = match step.direction {
+        MigrationDirection::Up => "up",
+        MigrationDirection::Down => "down",
+    };
+    (
+        step.version,
+        step.name.clone(),
+        direction.to_owned(),
+        step.sql.clone(),
+    )
+}
+
+async fn lock_mysql_migrations(pool: &MySqlPool) -> anyhow::Result<PoolConnection<MySql>> {
+    let mut connection = pool.acquire().await?;
+    // Named locks outlive transactions. Never return an interrupted session to the pool.
+    connection.close_on_drop();
+    let locked: Option<i64> =
+        sqlx::query_scalar("SELECT GET_LOCK(CONCAT('roze:', LEFT(SHA2(DATABASE(), 256), 59)), 30)")
+            .fetch_one(&mut *connection)
+            .await?;
+    anyhow::ensure!(locked == Some(1), "could not acquire MySQL migration lock");
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS roze_migration_in_progress (slot TINYINT PRIMARY KEY, version BIGINT NOT NULL, name TEXT NOT NULL, direction VARCHAR(4) NOT NULL, step_sql LONGTEXT NOT NULL) ENGINE=InnoDB",
+    )
+    .execute(&mut *connection)
+    .await?;
+    Ok(connection)
+}
+
+async fn mysql_pending_step(
+    connection: &mut MySqlConnection,
+) -> anyhow::Result<Option<MysqlPendingStep>> {
+    Ok(sqlx::query_as(
+        "SELECT version, name, direction, step_sql FROM roze_migration_in_progress WHERE slot = 1",
+    )
+    .fetch_optional(connection)
+    .await?)
+}
+
+/// Executes MySQL steps with a durable marker before each statement.
+///
+/// An interrupted step requires schema verification and explicit reconciliation.
+pub async fn execute_mysql_plan(pool: &MySqlPool, plan: &MigrationPlan) -> anyhow::Result<()> {
+    ensure_mysql_ledger(pool).await?;
+    let mut connection = lock_mysql_migrations(pool).await?;
+    if let Some((version, name, direction, _)) = mysql_pending_step(&mut connection).await? {
+        anyhow::bail!("MySQL migration {version} ({name}, {direction}) is unfinished; verify the schema and resolve the interrupted step before retrying");
+    }
+    for step in &plan.steps {
+        let applied: Option<String> =
+            sqlx::query_scalar("SELECT name FROM roze_migrations WHERE version = ?")
+                .bind(step.version)
+                .fetch_optional(&mut *connection)
+                .await?;
+        if let Some(name) = &applied {
+            anyhow::ensure!(
+                name == &step.name,
+                "MySQL migration {} changed name since planning",
+                step.version
+            );
+        }
+        if matches!(step.direction, MigrationDirection::Up) == applied.is_some() {
+            continue;
+        }
+
+        let (version, name, direction, sql) = mysql_step_identity(step);
+        sqlx::query("INSERT INTO roze_migration_in_progress (slot, version, name, direction, step_sql) VALUES (1, ?, ?, ?, ?)")
+            .bind(version).bind(name).bind(direction).bind(sql)
+            .execute(&mut *connection).await?;
+        sqlx::query(AssertSqlSafe(step.sql.as_str()))
+            .execute(&mut *connection)
+            .await?;
+        finish_mysql_step(&mut connection, step, MysqlMigrationResolution::SqlApplied).await?;
+    }
+    Ok(())
+}
+
+/// Reconciles an interrupted MySQL step after an operator verifies the actual schema.
+///
+/// Returns false if there is no interrupted step. A different pending step is an error.
+pub async fn resolve_mysql_interrupted_step(
+    pool: &MySqlPool,
+    step: &MigrationStep,
+    resolution: MysqlMigrationResolution,
+) -> anyhow::Result<bool> {
+    let mut connection = lock_mysql_migrations(pool).await?;
+    let Some(pending) = mysql_pending_step(&mut connection).await? else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        pending == mysql_step_identity(step),
+        "the supplied step does not match the interrupted MySQL migration"
+    );
+    finish_mysql_step(&mut connection, step, resolution).await?;
+    Ok(true)
+}
+
+async fn finish_mysql_step(
+    connection: &mut MySqlConnection,
+    step: &MigrationStep,
+    resolution: MysqlMigrationResolution,
+) -> anyhow::Result<()> {
+    let mut transaction = connection.begin().await?;
+    if resolution == MysqlMigrationResolution::SqlApplied {
+        match step.direction {
+            MigrationDirection::Up => {
+                sqlx::query("INSERT INTO roze_migrations (version, name) VALUES (?, ?)")
+                    .bind(step.version)
+                    .bind(&step.name)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            MigrationDirection::Down => {
+                sqlx::query("DELETE FROM roze_migrations WHERE version = ? AND name = ?")
+                    .bind(step.version)
+                    .bind(&step.name)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM roze_migration_in_progress WHERE slot = 1")
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
 impl_runner!(
     apply_postgres_migrations,
     postgres_migration_records,
@@ -743,6 +876,28 @@ mod tests {
             .unwrap()
             .iter()
             .any(|record| record.version == 900001));
+
+        let step = &apply.steps[0];
+        {
+            let mut connection = lock_mysql_migrations(&pool).await.unwrap();
+            let (version, name, direction, sql) = mysql_step_identity(step);
+            sqlx::query("INSERT INTO roze_migration_in_progress (slot, version, name, direction, step_sql) VALUES (1, ?, ?, ?, ?)")
+                .bind(version).bind(name).bind(direction).bind(sql)
+                .execute(&mut *connection).await.unwrap();
+            sqlx::query(AssertSqlSafe(step.sql.as_str()))
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+        }
+        let error = execute_mysql_plan(&pool, &apply).await.unwrap_err();
+        assert!(error.to_string().contains("is unfinished"), "{error}");
+        assert!(
+            resolve_mysql_interrupted_step(&pool, step, MysqlMigrationResolution::SqlApplied)
+                .await
+                .unwrap()
+        );
+        execute_mysql_plan(&pool, &apply).await.unwrap();
+        rollback_mysql(&pool, &migrations, 0).await.unwrap();
     }
 
     #[tokio::test]

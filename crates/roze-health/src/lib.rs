@@ -245,7 +245,7 @@ impl HealthRegistry {
         let timeout = self.check_timeout;
         join_all(checks.into_iter().map(|registered| async move {
             let name = registered.name;
-            let check = AssertUnwindSafe((registered.check)()).catch_unwind();
+            let check = AssertUnwindSafe(async { (registered.check)().await }).catch_unwind();
             match tokio::time::timeout(timeout, check).await {
                 Ok(Ok(mut check)) => {
                     if check.name.is_empty() {
@@ -514,6 +514,24 @@ mod tests {
 
         assert!(!report.is_ready());
         assert_eq!(report.checks[1].name, "broken");
+        assert_eq!(
+            report.checks[1].message.as_deref(),
+            Some("health check panicked")
+        );
+        assert_eq!(report.checks[2].status, HealthStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn dependency_factory_panic_is_isolated_as_unhealthy() {
+        let registry = HealthRegistry::new();
+        registry.mark_ready();
+        registry.register_dependency("broken", || -> std::future::Ready<anyhow::Result<()>> {
+            panic!("failed to construct dependency check");
+        });
+        registry.register_dependency("healthy", || async { Ok(()) });
+
+        let report = registry.readiness_report().await;
+        assert!(!report.is_ready());
         assert_eq!(
             report.checks[1].message.as_deref(),
             Some("health check panicked")

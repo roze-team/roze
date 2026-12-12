@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use tokio::{
     sync::{mpsc, RwLock},
-    time::{self, Instant},
+    time,
 };
 use tracing::warn;
 
@@ -924,6 +924,14 @@ pub trait Subscriber: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
         Box::pin(async { Err(anyhow!("subscriber does not support watch")) })
     }
+
+    /// Watches configuration changes and, when supported, reconciles a snapshot
+    /// taken at the revision from which the subscription starts.
+    fn watch_snapshots(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
+        self.watch()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -992,7 +1000,10 @@ impl Subscriber for EtcdSubscriber {
 
             for endpoint in &endpoints {
                 match fetch_etcd_key(&client, endpoint, &key).await {
-                    Ok(value) => return Ok(value),
+                    Ok(snapshot) => match snapshot.value {
+                        Some(value) => return Ok(value),
+                        None => last_error = Some(anyhow!("etcd key {key} not found")),
+                    },
                     Err(err) => {
                         let err = with_proxy_diagnostic(err, endpoint);
                         warn!(%err, endpoint, key = %key, "fetching config from etcd failed");
@@ -1013,42 +1024,75 @@ impl Subscriber for EtcdSubscriber {
     fn watch(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
+        self.start_watch(false)
+    }
+
+    fn watch_snapshots(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
+        self.start_watch(true)
+    }
+}
+
+impl EtcdSubscriber {
+    fn start_watch(
+        &self,
+        include_initial: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
         let endpoints = self.endpoints.clone();
         let key = self.key.clone();
         Box::pin(async move {
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
-                let last_revision = Arc::new(AtomicI64::new(0));
-                loop {
+                let watch = async {
                     let client = reqwest::Client::new();
-                    let mut connected = false;
-                    for endpoint in config_center_endpoints(&endpoints, "http://127.0.0.1:2379") {
-                        match stream_etcd_watch(
-                            &client,
-                            &endpoint,
-                            &key,
-                            tx.clone(),
-                            last_revision.clone(),
-                        )
-                        .await
+                    let last_revision = AtomicI64::new(0);
+                    let mut send_snapshot = include_initial;
+                    loop {
+                        for endpoint in config_center_endpoints(&endpoints, "http://127.0.0.1:2379")
                         {
-                            Ok(()) => {
-                                connected = true;
-                                break;
+                            if last_revision.load(Ordering::SeqCst) == 0 {
+                                match fetch_etcd_key(&client, &endpoint, &key).await {
+                                    Ok(snapshot) => {
+                                        last_revision.store(snapshot.revision, Ordering::SeqCst);
+                                        if let (true, Some(value)) = (send_snapshot, snapshot.value)
+                                        {
+                                            if tx.send(value).is_err() {
+                                                return;
+                                            }
+                                        }
+                                        send_snapshot = true;
+                                    }
+                                    Err(err) => {
+                                        warn!(%err, %endpoint, "etcd watch snapshot unavailable");
+                                        continue;
+                                    }
+                                }
                             }
-                            Err(err) => {
-                                warn!(
-                                    %err,
-                                    endpoint = %endpoint,
-                                    key = %key,
-                                    "etcd native watch stream failed"
-                                );
+                            match stream_etcd_watch(&client, &endpoint, &key, &tx, &last_revision)
+                                .await
+                            {
+                                Ok(()) => return,
+                                Err(err) => {
+                                    if err.is::<EtcdWatchCompacted>() {
+                                        last_revision.store(0, Ordering::SeqCst);
+                                    }
+                                    warn!(
+                                        %err,
+                                        endpoint = %endpoint,
+                                        key = %key,
+                                        "etcd native watch stream failed"
+                                    );
+                                }
                             }
                         }
-                    }
-                    if !connected {
                         time::sleep(Duration::from_secs(1)).await;
                     }
+                };
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {}
+                    _ = watch => {}
                 }
             });
             Ok(rx)
@@ -1109,6 +1153,19 @@ impl Subscriber for CascadingSubscriber {
             Err(anyhow!("no config source supports watch"))
         })
     }
+
+    fn watch_snapshots(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>> {
+        Box::pin(async {
+            for source in &self.sources {
+                if source.supports_watch() {
+                    return source.watch_snapshots().await;
+                }
+            }
+            Err(anyhow!("no config source supports watch"))
+        })
+    }
 }
 
 type Listener<T> = Arc<dyn Fn(&T) + Send + Sync + 'static>;
@@ -1124,7 +1181,18 @@ struct ConfigCenterInner<T: Clone> {
 
 #[derive(Clone)]
 pub struct ConfigCenter<T: Clone> {
+    handle: Arc<ConfigCenterHandle<T>>,
+}
+
+struct ConfigCenterHandle<T: Clone> {
     inner: Arc<ConfigCenterInner<T>>,
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl<T: Clone> Drop for ConfigCenterHandle<T> {
+    fn drop(&mut self) {
+        self.watch.abort();
+    }
 }
 
 impl<T> ConfigCenter<T>
@@ -1156,35 +1224,41 @@ where
             reload_listeners: RwLock::new(Vec::new()),
             version: AtomicU64::new(0),
         });
-        let watch_inner = inner.clone();
-
-        tokio::spawn(watch_loop(
+        let watch = tokio::spawn(watch_loop(
             Arc::new(subscriber),
             options,
             initial_snapshot,
-            watch_inner,
+            Arc::clone(&inner),
             validator,
         ));
 
-        Ok(Self { inner })
+        Ok(Self {
+            handle: Arc::new(ConfigCenterHandle { inner, watch }),
+        })
     }
 
     pub async fn get_config(&self) -> T {
-        self.inner.value.read().await.clone()
+        self.handle.inner.value.read().await.clone()
     }
 
     pub async fn add_listener<F>(&self, listener: F)
     where
         F: Fn(&T) + Send + Sync + 'static,
     {
-        self.inner.listeners.write().await.push(Arc::new(listener));
+        self.handle
+            .inner
+            .listeners
+            .write()
+            .await
+            .push(Arc::new(listener));
     }
 
     pub async fn add_reload_listener<F>(&self, listener: F)
     where
         F: Fn(&ReloadResult<T>) + Send + Sync + 'static,
     {
-        self.inner
+        self.handle
+            .inner
             .reload_listeners
             .write()
             .await
@@ -1207,9 +1281,9 @@ async fn watch_loop<T>(
         .unwrap_or_else(|| "config-center".to_string());
     let mut last_hash = snapshot_hash(&last_snapshot);
     let mut last_failed_hash: Option<String> = None;
-    let mut pending: Option<(String, Instant)> = None;
+    let mut pending: Option<(String, time::Instant)> = None;
     let mut watch_rx = if subscriber.supports_watch() {
-        match subscriber.watch().await {
+        match subscriber.watch_snapshots().await {
             Ok(rx) => {
                 tracing::info!(source = %source, "config center using native watch");
                 Some(rx)
@@ -1224,54 +1298,49 @@ async fn watch_loop<T>(
     };
 
     loop {
-        let snapshot = if let Some(rx) = &mut watch_rx {
-            match rx.recv().await {
-                Some(raw) => raw,
-                None => {
-                    warn!(source = %source, "config center native watch channel closed, fallback to polling");
-                    watch_rx = None;
-                    continue;
+        tokio::select! {
+            received = async {
+                if let Some(rx) = &mut watch_rx {
+                    rx.recv().await.map(Ok)
+                } else {
+                    time::sleep(options.poll_interval).await;
+                    Some(subscriber.value().await)
                 }
-            }
-        } else {
-            time::sleep(options.poll_interval).await;
-            match subscriber.value().await {
-                Ok(raw) => raw,
-                Err(err) => {
-                    warn!(%err, source = %source, "read config center value failed");
-                    continue;
-                }
-            }
-        };
+            } => {
+                let snapshot = match received {
+                    Some(Ok(raw)) => raw,
+                    Some(Err(err)) => {
+                        warn!(%err, source = %source, "read config center value failed");
+                        continue;
+                    }
+                    None => {
+                        warn!(source = %source, "config center native watch channel closed, fallback to polling");
+                        watch_rx = None;
+                        continue;
+                    }
+                };
 
-        let snapshot_hash = snapshot_hash(&snapshot);
-        if last_failed_hash
-            .as_ref()
-            .is_some_and(|failed_hash| failed_hash != &snapshot_hash)
-        {
-            last_failed_hash = None;
-        }
-        if snapshot_hash == last_hash {
-            pending = None;
-            continue;
-        }
-        if last_failed_hash.as_ref() == Some(&snapshot_hash) {
-            pending = None;
-            continue;
-        }
-
-        let now = Instant::now();
-        match &pending {
-            Some((cached, at)) if cached == &snapshot => {
-                if now.duration_since(*at) < options.debounce {
-                    continue;
+                let hash = snapshot_hash(&snapshot);
+                if last_failed_hash.as_ref().is_some_and(|failed| failed != &hash) {
+                    last_failed_hash = None;
                 }
-            }
-            _ => {
-                pending = Some((snapshot.clone(), now));
+                if hash == last_hash || last_failed_hash.as_ref() == Some(&hash) {
+                    pending = None;
+                } else if pending.as_ref().is_none_or(|(cached, _)| cached != &snapshot) {
+                    pending = Some((snapshot, time::Instant::now() + options.debounce));
+                }
                 continue;
             }
+            _ = async {
+                if let Some((_, deadline)) = &pending {
+                    time::sleep_until(*deadline).await;
+                }
+            }, if pending.is_some() => {}
         }
+        let Some((snapshot, _)) = pending.take() else {
+            continue;
+        };
+        let snapshot_hash = snapshot_hash(&snapshot);
 
         let parsed = match parse_config::<T>(&snapshot, options.format)
             .and_then(|parsed| validator(&parsed).map(|()| parsed))
@@ -1307,7 +1376,6 @@ async fn watch_loop<T>(
                     "parse config center value failed, keep old config"
                 );
 
-                pending = None;
                 last_failed_hash = Some(snapshot_hash);
                 continue;
             }
@@ -1360,7 +1428,6 @@ async fn watch_loop<T>(
         )
         .await;
 
-        pending = None;
         let changed_paths = result
             .diff
             .iter()
@@ -1656,7 +1723,16 @@ fn current_millis() -> u64 {
     }
 }
 
-async fn fetch_etcd_key(client: &reqwest::Client, endpoint: &str, key: &str) -> Result<String> {
+struct EtcdSnapshot {
+    value: Option<String>,
+    revision: i64,
+}
+
+async fn fetch_etcd_key(
+    client: &reqwest::Client,
+    endpoint: &str,
+    key: &str,
+) -> Result<EtcdSnapshot> {
     let body = json!({
         "key": STANDARD.encode(key),
     });
@@ -1669,15 +1745,21 @@ async fn fetch_etcd_key(client: &reqwest::Client, endpoint: &str, key: &str) -> 
         .error_for_status()?
         .json()
         .await?;
-    let first = response
-        .kvs
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("etcd key {key} not found"))?;
-    let decoded = STANDARD
-        .decode(first.value)
-        .map_err(|err| anyhow!("decode etcd value failed: {err}"))?;
-    String::from_utf8(decoded).map_err(|err| anyhow!("config value is not utf-8: {err}"))
+    let first = response.kvs.into_iter().next();
+    let revision = response
+        .header
+        .and_then(|header| header.revision)
+        .or_else(|| first.as_ref().and_then(|row| row.mod_revision.clone()))
+        .and_then(|revision| revision.parse().ok())
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| anyhow!("Etcd range response has no valid revision"))?;
+    let value = first
+        .map(|row| -> Result<String> {
+            let decoded = STANDARD.decode(row.value)?;
+            Ok(String::from_utf8(decoded)?)
+        })
+        .transpose()?;
+    Ok(EtcdSnapshot { value, revision })
 }
 
 fn with_proxy_diagnostic(err: anyhow::Error, endpoint: &str) -> anyhow::Error {
@@ -1692,8 +1774,8 @@ async fn stream_etcd_watch(
     client: &reqwest::Client,
     endpoint: &str,
     key: &str,
-    tx: mpsc::UnboundedSender<String>,
-    last_revision: Arc<AtomicI64>,
+    tx: &mpsc::UnboundedSender<String>,
+    last_revision: &AtomicI64,
 ) -> Result<()> {
     let mut create_request = serde_json::Map::new();
     create_request.insert("key".to_string(), json!(STANDARD.encode(key)));
@@ -1712,39 +1794,32 @@ async fn stream_etcd_watch(
         .map_err(|err| with_proxy_diagnostic(err.into(), endpoint))?
         .error_for_status()?;
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        buffer.push_str(std::str::from_utf8(&chunk)?);
-
-        while let Some(idx) = buffer.find('\n') {
-            let line = buffer[..idx].trim().to_string();
-            buffer = buffer[idx + 1..].to_string();
-            if line.is_empty() {
-                continue;
-            }
-            for update in etcd_watch_updates(&line)? {
+        buffer.extend_from_slice(&chunk);
+        let mut frames =
+            serde_json::Deserializer::from_slice(&buffer).into_iter::<EtcdWatchResponse>();
+        for frame in frames.by_ref() {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) if error.is_eof() => break,
+                Err(error) => return Err(error.into()),
+            };
+            for update in decode_etcd_watch(frame)? {
+                if let Some(value) = update.value {
+                    if tx.send(value).is_err() {
+                        return Ok(());
+                    }
+                }
                 if let Some(revision) = update.revision {
                     last_revision.fetch_max(revision, Ordering::SeqCst);
                 }
-                if let Some(value) = update.value {
-                    let _ = tx.send(value);
-                }
             }
         }
-
-        if let Ok(updates) = etcd_watch_updates(&buffer) {
-            buffer.clear();
-            for update in updates {
-                if let Some(revision) = update.revision {
-                    last_revision.fetch_max(revision, Ordering::SeqCst);
-                }
-                if let Some(value) = update.value {
-                    let _ = tx.send(value);
-                }
-            }
-        }
+        let consumed = frames.byte_offset();
+        buffer.drain(..consumed);
     }
 
     Err(anyhow!("etcd watch stream ended"))
@@ -1752,21 +1827,39 @@ async fn stream_etcd_watch(
 
 #[cfg(test)]
 fn etcd_watch_values(raw: &str) -> Result<Vec<String>> {
-    Ok(etcd_watch_updates(raw)?
+    Ok(decode_etcd_watch(serde_json::from_str(raw)?)?
         .into_iter()
         .filter_map(|update| update.value)
         .collect())
 }
 
-fn etcd_watch_updates(raw: &str) -> Result<Vec<EtcdWatchUpdate>> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
+#[derive(Debug)]
+struct EtcdWatchCompacted;
+
+impl std::fmt::Display for EtcdWatchCompacted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Etcd watch history was compacted")
     }
-    let response: EtcdWatchResponse = serde_json::from_str(raw)?;
+}
+
+impl std::error::Error for EtcdWatchCompacted {}
+
+fn decode_etcd_watch(response: EtcdWatchResponse) -> Result<Vec<EtcdWatchUpdate>> {
     let mut updates = Vec::new();
     let Some(result) = response.result else {
         return Ok(updates);
     };
+    if result
+        .compact_revision
+        .as_deref()
+        .and_then(|revision| revision.parse::<i64>().ok())
+        .is_some_and(|revision| revision > 0)
+    {
+        return Err(EtcdWatchCompacted.into());
+    }
+    if result.canceled {
+        return Err(anyhow!("Etcd watch canceled"));
+    }
     let header_revision = result
         .header
         .as_ref()
@@ -1823,6 +1916,7 @@ fn config_center_endpoints(configured: &[String], default: &str) -> Vec<String> 
 
 #[derive(Debug, Deserialize)]
 struct EtcdRangeResponse {
+    header: Option<EtcdWatchHeader>,
     #[serde(default)]
     kvs: Vec<EtcdKv>,
 }
@@ -1847,6 +1941,9 @@ struct EtcdWatchResult {
     header: Option<EtcdWatchHeader>,
     #[serde(default)]
     events: Vec<EtcdWatchEvent>,
+    #[serde(default)]
+    canceled: bool,
+    compact_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1931,6 +2028,83 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[tokio::test]
+    async fn dropping_last_config_center_handle_cancels_polling_and_watch() {
+        #[derive(Clone, Deserialize)]
+        struct TestConfig {
+            value: u32,
+        }
+
+        struct TestSubscriber {
+            watch: Option<std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
+        }
+
+        impl Subscriber for TestSubscriber {
+            fn value(&self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> {
+                Box::pin(async { Ok(r#"{"value":1}"#.to_owned()) })
+            }
+
+            fn supports_watch(&self) -> bool {
+                self.watch.is_some()
+            }
+
+            fn watch(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<String>>> + Send + '_>>
+            {
+                Box::pin(async { Ok(self.watch.as_ref().unwrap().lock().unwrap().take().unwrap()) })
+            }
+        }
+
+        for native_watch in [false, true] {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let center = ConfigCenter::<TestConfig>::new(
+                TestSubscriber {
+                    watch: native_watch.then(|| std::sync::Mutex::new(Some(receiver))),
+                },
+                ConfigCenterConfig {
+                    debounce: Duration::from_millis(20),
+                    poll_interval: Duration::from_millis(10),
+                    ..ConfigCenterConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            let worker = center.handle.watch.abort_handle();
+            let clone = center.clone();
+            drop(center);
+
+            if native_watch {
+                let (reloaded, mut updates) = mpsc::unbounded_channel();
+                clone
+                    .add_listener(move |value| {
+                        let _ = reloaded.send(value.value);
+                    })
+                    .await;
+                sender.send(r#"{"value":2}"#.to_owned()).unwrap();
+                assert_eq!(
+                    time::timeout(Duration::from_secs(2), updates.recv())
+                        .await
+                        .unwrap(),
+                    Some(2)
+                );
+            }
+            assert!(!worker.is_finished());
+
+            drop(clone);
+            time::timeout(Duration::from_secs(2), async {
+                if native_watch {
+                    sender.closed().await;
+                }
+                while !worker.is_finished() {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("watch worker must stop after the last handle is dropped");
+        }
+    }
+
     #[test]
     fn decodes_etcd_watch_values() {
         let value = STANDARD.encode("name: demo\n");
@@ -1951,6 +2125,16 @@ mod tests {
         let values = etcd_watch_values(&raw.to_string()).expect("watch values");
 
         assert_eq!(values, vec!["name: demo\n"]);
+    }
+
+    #[test]
+    fn etcd_compaction_requires_resynchronization() {
+        let response =
+            serde_json::from_str(r#"{"result":{"canceled":true,"compact_revision":"12"}}"#)
+                .unwrap();
+        assert!(decode_etcd_watch(response)
+            .unwrap_err()
+            .is::<EtcdWatchCompacted>());
     }
 
     async fn try_etcd_write(endpoint: &str, key: &str, value: &str) -> Result<()> {

@@ -11,7 +11,10 @@ use bytes::Bytes;
 use http::{header, HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::server::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+};
 use roze_service::{RuntimeService, ServiceFuture};
 use serde::Serialize;
 use tokio::{net::TcpListener, task::JoinSet};
@@ -64,6 +67,7 @@ pub struct RestConfig {
 pub struct RestServer<S> {
     config: RestConfig,
     make_service: S,
+    http2: bool,
 }
 
 #[allow(dead_code)]
@@ -160,6 +164,7 @@ impl<S> RestServer<S> {
                 graceful_shutdown_timeout: Duration::from_secs(10),
             },
             make_service,
+            http2: false,
         }
     }
 
@@ -167,7 +172,14 @@ impl<S> RestServer<S> {
         Self {
             config,
             make_service,
+            http2: false,
         }
+    }
+
+    /// Accept HTTP/2 prior-knowledge connections alongside HTTP/1.1.
+    pub fn with_http2(mut self) -> Self {
+        self.http2 = true;
+        self
     }
 
     pub fn config(&self) -> &RestConfig {
@@ -194,6 +206,7 @@ impl<S> RestServer<SharedService<S>> {
             make_service: SharedServiceWithConnectInfo {
                 service: self.make_service.service,
             },
+            http2: self.http2,
         }
     }
 }
@@ -273,10 +286,16 @@ where
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let addr = self.config.addr;
-        info!(addr = %addr, "REST server listening");
+        let listener = TcpListener::bind(self.config.addr).await?;
+        self.serve_listener(listener, shutdown).await
+    }
 
-        let listener = TcpListener::bind(addr).await?;
+    pub async fn serve_listener<F>(self, listener: TcpListener, shutdown: F) -> std::io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let addr = listener.local_addr()?;
+        info!(addr = %addr, "REST server listening");
         let mut make_service = self.make_service.clone();
         let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
@@ -299,12 +318,20 @@ where
                         .await
                         .expect("infallible make service");
                     let service = TowerToHyperService::new(service);
+                    let http2 = self.http2;
                     connections.spawn(async move {
-                        if let Err(error) = http1::Builder::new()
-                            .serve_connection(io, service)
-                            .with_upgrades()
-                            .await
-                        {
+                        let result = if http2 {
+                            auto::Builder::new(TokioExecutor::new())
+                                .serve_connection_with_upgrades(io, service)
+                                .await
+                        } else {
+                            http1::Builder::new()
+                                .serve_connection(io, service)
+                                .with_upgrades()
+                                .await
+                                .map_err(Into::into)
+                        };
+                        if let Err(error) = result {
                             tracing::debug!(error = %error, "HTTP connection closed with error");
                         }
                     });

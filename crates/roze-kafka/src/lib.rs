@@ -21,11 +21,11 @@ use tokio::{sync::broadcast, task::JoinHandle};
 #[cfg(feature = "rdkafka")]
 use rdkafka::{
     config::ClientConfig,
-    consumer::{CommitMode, Consumer, StreamConsumer},
+    consumer::{CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer},
     message::{Header, Headers, Message},
     producer::{FutureProducer, FutureRecord, Producer},
     util::Timeout,
-    Offset, TopicPartitionList,
+    ClientContext, Offset, TopicPartitionList,
 };
 #[cfg(feature = "rdkafka")]
 use regex::Regex;
@@ -628,7 +628,11 @@ fn bridge_mq_deliveries(
     let (sender, output) = broadcast::channel(256);
     tokio::spawn(async move {
         loop {
-            match receiver.recv().await {
+            let received = tokio::select! {
+                _ = sender.closed() => break,
+                received = receiver.recv() => received,
+            };
+            match received {
                 Ok(delivery) => {
                     let message = delivery.message().to_mq_message();
                     let ack_delivery = delivery.clone();
@@ -1068,11 +1072,9 @@ impl roze_mq::Publisher for RdkafkaProducer {
 
 #[cfg(feature = "rdkafka")]
 #[derive(Debug)]
-enum RdkafkaAckCmd {
-    Commit {
-        metadata: TopicOffsetMetadata,
-        result: oneshot::Sender<Result<(), String>>,
-    },
+struct RdkafkaAckCmd {
+    metadata: TopicOffsetMetadata,
+    result: oneshot::Sender<Result<(), String>>,
 }
 
 #[cfg(feature = "rdkafka")]
@@ -1081,6 +1083,65 @@ struct TopicOffsetMetadata {
     topic: String,
     partition: i32,
     next_offset: i64,
+    generation: u64,
+}
+
+#[cfg(feature = "rdkafka")]
+#[derive(Default)]
+struct SettlementContext {
+    generation: AtomicU64,
+}
+
+#[cfg(feature = "rdkafka")]
+impl ClientContext for SettlementContext {}
+
+#[cfg(feature = "rdkafka")]
+impl ConsumerContext for SettlementContext {
+    fn pre_rebalance(&self, _: &Rebalance<'_>) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(test, feature = "rdkafka"))]
+#[derive(Default)]
+struct PartitionSettlements {
+    delivered: VecDeque<(i64, bool)>,
+}
+
+#[cfg(any(test, feature = "rdkafka"))]
+impl PartitionSettlements {
+    fn delivered(&mut self, next_offset: i64) {
+        self.delivered.push_back((next_offset, false));
+    }
+
+    fn acknowledge(&mut self, next_offset: i64) -> Result<Option<i64>, &'static str> {
+        let Some((_, settled)) = self
+            .delivered
+            .iter_mut()
+            .find(|(offset, _)| *offset == next_offset)
+        else {
+            return Err("offset is no longer assigned to this consumer");
+        };
+        *settled = true;
+        Ok(self
+            .delivered
+            .iter()
+            .take_while(|(_, settled)| *settled)
+            .last()
+            .map(|(offset, _)| *offset))
+    }
+
+    fn committed(&mut self, next_offset: i64) -> usize {
+        let old_len = self.delivered.len();
+        while self
+            .delivered
+            .front()
+            .is_some_and(|(offset, _)| *offset <= next_offset)
+        {
+            self.delivered.pop_front();
+        }
+        old_len - self.delivered.len()
+    }
 }
 
 #[cfg(feature = "rdkafka")]
@@ -1198,7 +1259,7 @@ impl RdkafkaSubscriber {
         }
     }
 
-    fn build_consumer(&self) -> anyhow::Result<StreamConsumer> {
+    fn build_consumer(&self) -> anyhow::Result<StreamConsumer<SettlementContext>> {
         if self.config.normalized_brokers().is_empty() {
             return Err(anyhow::anyhow!("kafka broker list is empty"));
         }
@@ -1228,14 +1289,14 @@ impl RdkafkaSubscriber {
                     "false"
                 },
             )
-            .create()?;
+            .create_with_context(SettlementContext::default())?;
 
         Ok(consumer)
     }
 
     fn topics_for_subscription(
         &self,
-        consumer: &StreamConsumer,
+        consumer: &StreamConsumer<SettlementContext>,
         requested_topic: &str,
     ) -> anyhow::Result<Vec<String>> {
         if let Some(regex_str) = &self.config.topic_regex {
@@ -1259,7 +1320,7 @@ impl RdkafkaSubscriber {
     }
 
     fn commit_with_consumer(
-        consumer: &StreamConsumer,
+        consumer: &StreamConsumer<SettlementContext>,
         meta: &TopicOffsetMetadata,
     ) -> anyhow::Result<()> {
         let mut offsets = TopicPartitionList::new();
@@ -1284,17 +1345,33 @@ impl Subscriber for RdkafkaSubscriber {
         let topic_refs: Vec<&str> = topics.iter().map(String::as_str).collect();
         consumer.subscribe(&topic_refs)?;
 
-        let (sender, _receiver) = broadcast::channel(256);
-        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<RdkafkaAckCmd>();
+        let (sender, receiver) = broadcast::channel(256);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<RdkafkaAckCmd>(256);
         let cfg = self.config.clone();
-        let sender_for_task = sender.clone();
+        let auto_commit = cfg.enable_auto_commit && !cfg.enable_manual_ack;
 
         tokio::spawn(async move {
+            let mut pending = HashMap::<(String, i32), PartitionSettlements>::new();
+            let mut in_flight = 0;
+            let mut generation = consumer.context().generation.load(Ordering::Acquire);
             loop {
+                let current_generation = consumer.context().generation.load(Ordering::Acquire);
+                if current_generation != generation {
+                    generation = current_generation;
+                    pending.clear();
+                    in_flight = 0;
+                }
                 tokio::select! {
-                    maybe_msg = consumer.recv() => {
+                    _ = sender.closed() => break,
+                    maybe_msg = consumer.recv(), if auto_commit || in_flight < 128 => {
                         match maybe_msg {
                             Ok(msg) => {
+                                let current_generation = consumer.context().generation.load(Ordering::Acquire);
+                                if current_generation != generation {
+                                    generation = current_generation;
+                                    pending.clear();
+                                    in_flight = 0;
+                                }
                                 let payload_bytes = msg.payload().unwrap_or(&[]).to_vec();
                                 let payload = serde_json::from_slice::<serde_json::Value>(&payload_bytes)
                                     .unwrap_or_else(|_| serde_json::json!(String::from_utf8_lossy(&payload_bytes)));
@@ -1323,43 +1400,52 @@ impl Subscriber for RdkafkaSubscriber {
                                     topic: msg.topic().to_string(),
                                     partition: msg.partition(),
                                     next_offset: msg.offset() + 1,
+                                    generation,
                                 };
+                                if !auto_commit {
+                                    pending.entry((commit_meta.topic.clone(), commit_meta.partition))
+                                        .or_default().delivered(commit_meta.next_offset);
+                                    in_flight += 1;
+                                }
                                 let cfg_for_nack = cfg.clone();
                                 let message_for_nack = message.clone();
-                                let ack_tx = ack_tx.clone();
-                                let delivery = Delivery::new(
-                                    message,
-                                    Arc::new(move || {
+                                let ack: DeliveryAction = Arc::new({
+                                    let ack_tx = ack_tx.clone();
+                                    move || {
                                         let ack_tx = ack_tx.clone();
-                                        let meta = commit_meta.clone();
+                                        let metadata = commit_meta.clone();
                                         Box::pin(async move {
-                                            let (result_tx, result_rx) = oneshot::channel();
-                                            ack_tx
-                                                .send(RdkafkaAckCmd::Commit {
-                                                    metadata: meta,
-                                                    result: result_tx,
-                                                })
+                                            let (result, response) = oneshot::channel();
+                                            ack_tx.send(RdkafkaAckCmd { metadata, result }).await
                                                 .map_err(|_| anyhow::anyhow!("ack channel closed"))?;
-                                            result_rx
-                                                .await
+                                            response.await
                                                 .map_err(|_| anyhow::anyhow!("ack result channel closed"))?
                                                 .map_err(anyhow::Error::msg)
                                         })
-                                    }),
+                                    }
+                                });
+                                let settle_recovery = ack.clone();
+                                let delivery = Delivery::new(
+                                    message,
+                                    ack,
                                     Arc::new(move || {
                                         let cfg = cfg_for_nack.clone();
                                         let message = message_for_nack.clone();
+                                        let settle = settle_recovery.clone();
                                         Box::pin(async move {
                                             record_kafka_event(
                                                 &message.topic,
                                                 message.group.as_deref(),
                                                 "nacked",
                                             );
-                                            publish_recover(cfg, message).await
+                                            publish_recover(cfg, message).await?;
+                                            settle().await
                                         })
                                     }),
                                 );
-                                let _ = sender_for_task.send(delivery);
+                                if sender.send(delivery).is_err() {
+                                    break;
+                                }
                             }
                             Err(err) => {
                                 tracing::warn!(error=%err, "kafka receive failed");
@@ -1367,8 +1453,24 @@ impl Subscriber for RdkafkaSubscriber {
                         }
                     }
                     maybe_ack = ack_rx.recv() => {
-                        if let Some(RdkafkaAckCmd::Commit { metadata, result }) = maybe_ack {
-                            if let Err(err) = RdkafkaSubscriber::commit_with_consumer(&consumer, &metadata) {
+                        if let Some(RdkafkaAckCmd { mut metadata, result }) = maybe_ack {
+                            let settled = (|| -> anyhow::Result<()> {
+                                if metadata.generation != consumer.context().generation.load(Ordering::Acquire) {
+                                    anyhow::bail!("consumer assignment changed before settlement");
+                                }
+                                if auto_commit {
+                                    return Ok(());
+                                }
+                                let state = pending.get_mut(&(metadata.topic.clone(), metadata.partition))
+                                    .ok_or_else(|| anyhow::anyhow!("partition is no longer assigned"))?;
+                                if let Some(next_offset) = state.acknowledge(metadata.next_offset).map_err(anyhow::Error::msg)? {
+                                    metadata.next_offset = next_offset;
+                                    RdkafkaSubscriber::commit_with_consumer(&consumer, &metadata)?;
+                                    in_flight -= state.committed(next_offset);
+                                }
+                                Ok(())
+                            })();
+                            if let Err(err) = settled {
                                 let message = err.to_string();
                                 let _ = result.send(Err(message.clone()));
                                 record_kafka_event(&metadata.topic, Some(&cfg.group_id_or_default()), "commit_failed");
@@ -1383,7 +1485,7 @@ impl Subscriber for RdkafkaSubscriber {
             }
         });
 
-        Ok(sender.subscribe())
+        Ok(receiver)
     }
 }
 
@@ -1780,6 +1882,20 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn partition_commits_only_the_delivered_prefix() {
+        let mut state = PartitionSettlements::default();
+        state.delivered(11);
+        state.delivered(14);
+        state.delivered(15);
+        assert_eq!(state.acknowledge(14), Ok(None));
+        assert_eq!(state.acknowledge(11), Ok(Some(14)));
+        assert_eq!(state.committed(14), 2);
+        assert!(state.acknowledge(14).is_err());
+        assert_eq!(state.acknowledge(15), Ok(Some(15)));
+        assert_eq!(state.committed(15), 1);
+    }
 
     #[test]
     fn formats_brokers_and_topics() {
@@ -2267,10 +2383,6 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
-                if let Some(recovery_started_at) = recovery_started.take() {
-                    recoveries = recoveries.saturating_add(1);
-                    recovery_latency.observe(recovery_started_at.elapsed());
-                }
             }
             let operation_started = std::time::Instant::now();
             let mut message = KafkaRecord::new(
@@ -2309,6 +2421,7 @@ mod tests {
 
             delivered = delivered.saturating_add(1);
             delivery_latency.observe(operation_started.elapsed());
+            // Broker metadata can be available before the consumer group can acknowledge again.
             if let Some(recovery_started) = recovery_started.take() {
                 recoveries = recoveries.saturating_add(1);
                 recovery_latency.observe(recovery_started.elapsed());

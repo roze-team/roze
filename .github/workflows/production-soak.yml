@@ -18,8 +18,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  attestations: write
 
 concurrency:
   group: production-soak-${{ github.event.inputs.area || 'matrix' }}-${{ github.event.inputs.duration || '24h' }}
@@ -53,7 +51,6 @@ jobs:
         run: bash scripts/production-soak-ci.sh "${{ matrix.area }}" "$DURATION" "$EVIDENCE_DIR"
 
       - name: Upload raw evidence for attestation
-        id: upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -61,6 +58,52 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}
           if-no-files-found: error
           retention-days: 90
+
+  publish-evidence:
+    name: Sign ${{ matrix.area }} soak evidence
+    needs: soak
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        area: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.area)) || fromJSON('["gateway","mq","config-center","lifecycle","generated-systems"]') }}
+    env:
+      DURATION: ${{ github.event.inputs.duration || '24h' }}
+      EVIDENCE_DIR: target/production-evidence/${{ matrix.area }}-${{ github.event.inputs.duration || '24h' }}
+      RAW_ARTIFACT: roze-raw-${{ matrix.area }}-${{ github.event.inputs.duration || '24h' }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.RAW_ARTIFACT }}
+          path: ${{ env.EVIDENCE_DIR }}
+
+      - name: Verify downloaded fixed-runner evidence
+        id: raw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          metadata="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | [.name, (.id|tostring), .digest] | @tsv')"
+          while IFS=$'\t' read -r name id digest; do
+            if [[ "$name" == "$RAW_ARTIFACT" ]]; then
+              [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              printf 'id=%s\ndigest=%s\n' "$id" "$digest" >>"$GITHUB_OUTPUT"
+              break
+            fi
+          done <<<"$metadata"
+          test -s "$GITHUB_OUTPUT"
+          cd "$EVIDENCE_DIR"
+          sha256sum --check --strict SHA256SUMS
+          node -e 'const run = require("./run.json"); if (run.revision !== process.env.GITHUB_SHA || run.status !== "passed") process.exit(1)'
 
       - name: Attest evidence provenance
         id: attest
@@ -73,8 +116,8 @@ jobs:
         if: success()
         shell: bash
         env:
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ steps.raw.outputs.id }}
+          ARTIFACT_DIGEST: ${{ steps.raw.outputs.digest }}
           ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
         run: |
           case "${{ matrix.area }}" in
@@ -107,5 +150,5 @@ jobs:
         run: |
           cat "$EVIDENCE_DIR/summary.md" >>"$GITHUB_STEP_SUMMARY"
           printf '\n- Artifact ID: `%s`\n- Artifact digest: `%s`\n' \
-            "${{ steps.upload_complete.outputs.artifact-id || steps.upload.outputs.artifact-id }}" \
-            "${{ steps.upload_complete.outputs.artifact-digest || steps.upload.outputs.artifact-digest }}" >>"$GITHUB_STEP_SUMMARY"
+            "${{ steps.upload_complete.outputs.artifact-id || steps.raw.outputs.id }}" \
+            "${{ steps.upload_complete.outputs.artifact-digest || steps.raw.outputs.digest }}" >>"$GITHUB_STEP_SUMMARY"

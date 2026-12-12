@@ -818,11 +818,14 @@ mod tests {
             }
         }
 
-        let addr = test_addr().await;
-        let (shutdown, listener) = roze_shutdown::channel();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local address");
+        let (shutdown, shutdown_listener) = roze_shutdown::channel();
         let server = tokio::spawn(
             RestServer::new(addr, Router::new().route("/ws", get(reject)))
-                .serve_with_shutdown(listener.wait()),
+                .serve_listener(listener, shutdown_listener.wait()),
         );
         let uri: Uri = format!("ws://{addr}/ws").parse().expect("URI");
         let error = ClientBuilder::from_uri(uri)
@@ -834,7 +837,15 @@ mod tests {
             .connect()
             .await
             .expect_err("unrequested selection must fail");
-        assert!(error.to_string().contains("400"));
+        assert!(
+            matches!(
+                error,
+                tokio_websockets::Error::Upgrade(
+                    tokio_websockets::upgrade::Error::DidNotSwitchProtocols(400)
+                )
+            ),
+            "unexpected handshake failure: {error:?}"
+        );
 
         shutdown.trigger();
         server.await.expect("server task").expect("server result");

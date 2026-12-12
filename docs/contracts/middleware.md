@@ -111,14 +111,12 @@ rest:
 ```
 
 The common middleware handles preflight `OPTIONS` before route method
-rejection, adds allow/expose/credentials headers to normal responses, and omits
-authorization headers for disallowed origins. When `allow_origins` contains
-`"*"` together with `allow_credentials: true`, Roze mirrors the validated
-request origin because browsers reject wildcard credential responses.
-
-Use `["*"]` for wildcard origins, methods, or headers. Do not combine wildcard
-origins with credentialed browser requests in production; browsers reject that
-combination by specification.
+rejection and applies the configured origin policy to normal responses. An empty
+origin list or a list containing `"*"` permits requests from any origin without
+credentials. Set `allow_credentials: true` with an explicit list of trusted
+origins for requests that need cookies or other browser credentials. With an
+explicit origin list and credentials enabled, wildcard methods and allowed
+headers mirror the values in the preflight request.
 
 ## Circuit Breaker State Machine
 

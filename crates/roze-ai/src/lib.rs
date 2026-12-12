@@ -7,6 +7,8 @@
 mod agent;
 mod compose;
 mod error;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod model;
 mod openai_compatible;
 mod prompt;

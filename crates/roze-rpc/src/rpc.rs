@@ -16,8 +16,8 @@ use crate::{
         build_balancer, AttemptLease, AttemptOutcome, Balancer, BalancerKind, EwmaP2cBalancer,
     },
     registry::{
-        registry_config_from_rpc_client_etcd, CachedRegistryResolver, EtcdRegistry, Registry,
-        ServiceInstance,
+        registry_config_from_rpc_client_etcd, CachedRegistryResolver, EtcdRegistry,
+        KubernetesRegistry, Registry, ServiceInstance,
     },
 };
 use roze_context::{AuthContext, Context};
@@ -124,7 +124,26 @@ pub struct DynamicRpcChannels {
     channels: Arc<DashMap<String, Channel>>,
     cache: Arc<Mutex<Option<DynamicDiscoveryCache>>>,
     cache_ttl: Duration,
-    watch_started: Arc<AtomicBool>,
+    watch: Arc<RegistryWatch>,
+}
+
+#[derive(Default)]
+struct RegistryWatch {
+    started: AtomicBool,
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for RegistryWatch {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .expect("RPC discovery watch lock poisoned")
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -182,6 +201,8 @@ impl DynamicRpcChannels {
         } else if let Some(etcd) = config.etcd.as_ref() {
             let registry_config = registry_config_from_rpc_client_etcd(etcd);
             DynamicDiscoverySource::Registry(Arc::new(EtcdRegistry::try_new(&registry_config)?))
+        } else if let Some(target) = kubernetes_target(config) {
+            DynamicDiscoverySource::Registry(Arc::new(KubernetesRegistry::in_cluster(target)?))
         } else {
             return Ok(None);
         };
@@ -192,7 +213,7 @@ impl DynamicRpcChannels {
             channels: Arc::new(DashMap::new()),
             cache: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(5),
-            watch_started: Arc::new(AtomicBool::new(false)),
+            watch: Arc::new(RegistryWatch::default()),
         }))
     }
 
@@ -306,7 +327,8 @@ impl DynamicRpcChannels {
     async fn ensure_registry_watch(&self, service: &str, registry: &Arc<dyn Registry>) {
         if !registry.supports_watch()
             || self
-                .watch_started
+                .watch
+                .started
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
@@ -315,7 +337,7 @@ impl DynamicRpcChannels {
         let mut receiver = match registry.watch(service).await {
             Ok(receiver) => receiver,
             Err(error) => {
-                self.watch_started.store(false, Ordering::Release);
+                self.watch.started.store(false, Ordering::Release);
                 tracing::warn!(
                     service,
                     error = %error,
@@ -325,9 +347,14 @@ impl DynamicRpcChannels {
             }
         };
         let cache = Arc::clone(&self.cache);
-        let watch_started = Arc::clone(&self.watch_started);
+        let watch = Arc::downgrade(&self.watch);
         let service = service.to_string();
-        tokio::spawn(async move {
+        let mut watch_task = self
+            .watch
+            .task
+            .lock()
+            .expect("RPC discovery watch lock poisoned");
+        let task = tokio::spawn(async move {
             while let Some(instances) = receiver.recv().await {
                 *cache.lock().expect("RPC discovery cache poisoned") =
                     Some(DynamicDiscoveryCache {
@@ -335,12 +362,15 @@ impl DynamicRpcChannels {
                         instances,
                     });
             }
-            watch_started.store(false, Ordering::Release);
+            if let Some(watch) = watch.upgrade() {
+                watch.started.store(false, Ordering::Release);
+            }
             tracing::warn!(
                 service,
                 "RPC registry watch ended; TTL discovery will restart it"
             );
         });
+        *watch_task = Some(task.abort_handle());
     }
 }
 
@@ -455,32 +485,22 @@ pub fn auth_interceptor(
             .ok_or_else(|| Status::unauthenticated("missing bearer token"))?;
         let claims =
             verify_token(token, &config).map_err(|err| Status::unauthenticated(err.to_string()))?;
-        insert_metadata(
-            req.metadata_mut(),
-            roze_context::SUBJECT_HEADER,
-            &claims.sub,
-        );
-        if let Some(tenant) = claims.tenant.as_deref() {
-            insert_metadata(req.metadata_mut(), roze_context::TENANT_HEADER, tenant);
-        }
-        if !claims.roles.is_empty() {
-            insert_metadata(
-                req.metadata_mut(),
-                roze_context::ROLES_HEADER,
-                &claims.roles.join(","),
-            );
-        }
         let context = request_context(&req).with_auth(AuthContext {
             subject: claims.sub.clone(),
             roles: claims.roles.clone(),
             tenant: claims.tenant.clone(),
         });
-        req.extensions_mut().insert(roze_auth::principal(
-            claims.sub.clone(),
-            claims.roles.clone(),
-            claims.tenant.clone(),
-        ));
+        for header in [
+            roze_context::SUBJECT_HEADER,
+            roze_context::TENANT_HEADER,
+            roze_context::ROLES_HEADER,
+        ] {
+            req.metadata_mut().remove(header);
+        }
+        req.extensions_mut()
+            .insert(roze_auth::AuthPrincipal::from(claims));
         apply_request_context(&mut req, &context);
+        req.extensions_mut().insert(context);
         Ok(req)
     }
 }
@@ -537,6 +557,17 @@ pub async fn connect_channel_from_config(
 ) -> anyhow::Result<Channel> {
     validate_rpc_client_config_mode(config)?;
     let options = RpcClientOptions::from_config(config);
+    if let Some(target) = kubernetes_target(config) {
+        let registry = KubernetesRegistry::in_cluster(target)?;
+        let balancer = build_balancer(rpc_client_balancer_kind(config));
+        return connect_via_registry_with_options(
+            registry.service_name(),
+            &registry,
+            balancer.as_ref(),
+            options,
+        )
+        .await;
+    }
     if let Some(target) = config.target.as_deref().filter(|target| !target.is_empty()) {
         info!(
             mode = "target",
@@ -570,6 +601,10 @@ pub async fn connect_channel_from_config(
 
     let target = rpc_client_target(config)?;
     connect_channel_with_options(target, options).await
+}
+
+fn kubernetes_target(config: &roze_config::RpcClientConfig) -> Option<&str> {
+    config.target.as_deref()?.strip_prefix("k8s://")
 }
 
 pub fn rpc_client_balancer_kind(config: &roze_config::RpcClientConfig) -> BalancerKind {
@@ -2678,6 +2713,73 @@ mod tests {
     }
 
     #[test]
+    fn auth_interceptor_keeps_only_verified_identity() {
+        let config = JwtConfig {
+            jwt_keys: vec![roze_jwt::JwtKey {
+                id: "test".into(),
+                secret: "test-signing-key-at-least-32-bytes".into(),
+            }],
+            jwt_active_key_id: "test".into(),
+            jwt_issuer: "issuer".into(),
+            jwt_audience: "service".into(),
+            jwt_expiration_secs: 60,
+            jwt_clock_skew_secs: 0,
+            revoked_token_ids: Vec::new(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as usize;
+        let token = roze_jwt::issue_token(
+            &roze_jwt::Claims {
+                sub: "user".into(),
+                roles: Vec::new(),
+                tenant: None,
+                permissions: vec!["read".into()],
+                scopes: Vec::new(),
+                iss: config.jwt_issuer.clone(),
+                aud: config.jwt_audience.clone(),
+                jti: "test-token".into(),
+                iat: now,
+                exp: now + 60,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut request = Request::new(());
+        insert_metadata(
+            request.metadata_mut(),
+            "authorization",
+            &format!("Bearer {token}"),
+        );
+        insert_metadata(
+            request.metadata_mut(),
+            roze_context::TENANT_HEADER,
+            "tenant",
+        );
+        insert_metadata(request.metadata_mut(), roze_context::ROLES_HEADER, "role");
+
+        let authenticated = auth_interceptor(config)(request).unwrap();
+        let context = request_context(&authenticated);
+        assert_eq!(context.subject().as_deref(), Some("user"));
+        assert!(context.tenant().is_none());
+        assert!(context.roles().is_empty());
+        assert!(authenticated
+            .metadata()
+            .get(roze_context::TENANT_HEADER)
+            .is_none());
+        assert!(authenticated
+            .metadata()
+            .get(roze_context::ROLES_HEADER)
+            .is_none());
+        let principal = authenticated
+            .extensions()
+            .get::<roze_auth::AuthPrincipal>()
+            .unwrap();
+        assert_eq!(principal.permissions, ["read"]);
+    }
+
+    #[test]
     fn request_context_restores_standard_metadata() {
         let mut request = Request::new(());
         insert_metadata(
@@ -2957,7 +3059,7 @@ mod tests {
             channels: Arc::new(DashMap::new()),
             cache: Arc::new(Mutex::new(None)),
             cache_ttl: Duration::from_secs(60),
-            watch_started: Arc::new(AtomicBool::new(false)),
+            watch: Arc::new(RegistryWatch::default()),
         };
 
         assert_eq!(

@@ -23,6 +23,19 @@ struct FlightState {
     result: Option<Result<Arc<dyn Any + Send + Sync>, String>>,
 }
 
+struct RunningFlight<'a>(&'a FlightEntry);
+
+impl Drop for RunningFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .expect("singleflight entry lock poisoned")
+            .running = false;
+        self.0.notify.notify_waiters();
+    }
+}
+
 impl FlightEntry {
     fn new() -> Self {
         Self {
@@ -56,6 +69,7 @@ impl SingleFlightGroup {
         let mut loader = Some(loader);
 
         loop {
+            let notified = entry.notify.notified();
             enum Action {
                 Load,
                 Wait,
@@ -86,6 +100,7 @@ impl SingleFlightGroup {
 
             match action {
                 Action::Load => {
+                    let _running = RunningFlight(&entry);
                     let output =
                         loader.take().expect("singleflight loader already consumed")().await;
                     let mut state = entry
@@ -96,11 +111,9 @@ impl SingleFlightGroup {
                         Ok(value) => Ok(Arc::new(value) as Arc<dyn Any + Send + Sync>),
                         Err(err) => Err(err),
                     });
-                    state.running = false;
-                    entry.notify.notify_waiters();
                 }
                 Action::Wait => {
-                    entry.notify.notified().await;
+                    notified.await;
                 }
             }
         }
@@ -148,4 +161,30 @@ mod tests {
         assert_eq!(b.await.expect("join"), 42);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+}
+#[tokio::test]
+async fn cancelled_loader_releases_the_key() {
+    let group = SingleFlightGroup::new();
+    let started = Arc::new(Notify::new());
+    let leader = tokio::spawn({
+        let group = group.clone();
+        let started = Arc::clone(&started);
+        async move {
+            group
+                .do_call("key", || async {
+                    started.notify_one();
+                    std::future::pending::<Result<u64, String>>().await
+                })
+                .await
+        }
+    });
+    started.notified().await;
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        group.do_call("key", || async { Ok(42) }),
+    )
+    .await;
+    assert_eq!(result.unwrap().unwrap(), 42);
 }

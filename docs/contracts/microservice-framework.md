@@ -87,6 +87,27 @@ Etcd registry 的 `registry.user` / `registry.pass` 启用用户认证；
 并发执行依赖检查，`/startupz` 只反映 startup/draining 阶段；运行期间依赖失联
 会立即使 readiness 失败，但不会把进程 liveness 误报为失败。
 
+## Kubernetes EndpointSlice 发现
+
+集群内的 RPC 客户端可使用 `target: k8s://orders/order-rpc:8080`。省略端口时，
+从每个 EndpointSlice 选择第一个有效 TCP 端口。解析器合并 Service 对应的 Slice，
+排除 `ready: false` 的 Pod 地址，并通过 watch 更新 P2C 的候选集合。API watch
+中断或版本过期后会重新列举。
+
+调用方 Pod 需要挂载 ServiceAccount 令牌和 CA。为该账号在目标 namespace 授予
+`discovery.k8s.io` 的 `endpointslices` 的 `list` 和 `watch` 权限。部署模板默认为
+`automountServiceAccountToken: false`，使用该发现模式的 Pod 可通过部署覆盖启用挂载。
+
+真实集群测试在测试 Pod 内运行，环境变量 `ROZE_TEST_KUBE_TARGET` 传入
+`namespace/service[:port]`，`ROZE_TEST_KUBE_INITIAL_ADDR` 和
+`ROZE_TEST_KUBE_UPDATED_ADDR` 传入变更前后的地址和端口。为独立测试 Service 创建一个
+带对应 `kubernetes.io/service-name` 标签的 EndpointSlice。等待测试日志确认初次 list 后，
+将该 Slice 的地址改为预期的新值，测试会检查 watch 更新。
+
+```bash
+cargo test -p roze-rpc --lib real_kubernetes_endpoint_slice_list_and_watch -- --ignored --nocapture
+```
+
 ## 连接模式与代理诊断
 
 RPC client 必须且只能选择一种连接模式：

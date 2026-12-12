@@ -15,14 +15,19 @@ DEADLINE=$((STARTED + SECONDS_REQUIRED))
 ITERATION=0
 ITERATION_LATENCIES="$(mktemp)"
 
+COMPOSE_FILE="${ROZE_REFERENCE_COMPOSE_FILE:-docker-compose.integration.yml}"
+if [[ -z "${ROZE_REFERENCE_COMPOSE_PROJECT:-}" ]]; then
+  export ROZE_REFERENCE_COMPOSE_PROJECT="roze-generated-soak-${GITHUB_RUN_ID:-local}-$$"
+  export ROZE_REFERENCE_REMOVE_VOLUMES=1
+fi
+
 cleanup() {
-  if [[ -n "${ROZE_REFERENCE_COMPOSE_PROJECT:-}" ]]; then
-    docker compose -p "$ROZE_REFERENCE_COMPOSE_PROJECT" \
-      -f "${ROZE_REFERENCE_COMPOSE_FILE:-docker-compose.integration.yml}" \
-      down --remove-orphans || true
-  else
-    docker compose -f docker-compose.integration.yml down --remove-orphans || true
+  local flags=(--remove-orphans)
+  if [[ "${ROZE_REFERENCE_REMOVE_VOLUMES:-0}" == "1" ]]; then
+    flags+=(--volumes)
   fi
+  docker compose -p "$ROZE_REFERENCE_COMPOSE_PROJECT" -f "$COMPOSE_FILE" \
+    down "${flags[@]}" || true
   rm -f "$ITERATION_LATENCIES"
 }
 trap cleanup EXIT

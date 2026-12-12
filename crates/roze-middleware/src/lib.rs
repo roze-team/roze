@@ -320,23 +320,22 @@ fn unauthorized_response() -> roze_http::HttpResponse {
 
 fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
     use roze_http::http::{HeaderName, HeaderValue, Method};
-    use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+    use tower_http::cors::{AllowHeaders, AllowMethods, Any, CorsLayer};
 
     let Some(config) = config else {
         return CorsLayer::permissive();
     };
     let mut layer = CorsLayer::new();
+    let wildcard_origin =
+        config.allow_origins.is_empty() || config.allow_origins.iter().any(|value| value == "*");
+    let allow_credentials = config.allow_credentials && !wildcard_origin;
     let origins = config
         .allow_origins
         .iter()
         .filter_map(|value| value.parse::<HeaderValue>().ok())
         .collect::<Vec<_>>();
-    if config.allow_origins.is_empty() || config.allow_origins.iter().any(|value| value == "*") {
-        layer = if config.allow_credentials {
-            layer.allow_origin(AllowOrigin::mirror_request())
-        } else {
-            layer.allow_origin(Any)
-        };
+    if wildcard_origin {
+        layer = layer.allow_origin(Any);
     } else if !origins.is_empty() {
         layer = layer.allow_origin(origins);
     }
@@ -345,7 +344,11 @@ fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
         .iter()
         .filter_map(|value| value.parse::<Method>().ok())
         .collect::<Vec<_>>();
-    layer = if methods.is_empty() {
+    let wildcard_methods =
+        methods.is_empty() || config.allow_methods.iter().any(|value| value == "*");
+    layer = if wildcard_methods && allow_credentials {
+        layer.allow_methods(AllowMethods::mirror_request())
+    } else if wildcard_methods {
         layer.allow_methods(Any)
     } else {
         layer.allow_methods(methods)
@@ -355,7 +358,11 @@ fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
         .iter()
         .filter_map(|value| value.parse::<HeaderName>().ok())
         .collect::<Vec<_>>();
-    layer = if headers.is_empty() {
+    let wildcard_headers =
+        headers.is_empty() || config.allow_headers.iter().any(|value| value == "*");
+    layer = if wildcard_headers && allow_credentials {
+        layer.allow_headers(AllowHeaders::mirror_request())
+    } else if wildcard_headers {
         layer.allow_headers(Any)
     } else {
         layer.allow_headers(headers)
@@ -363,12 +370,13 @@ fn cors_layer(config: Option<&CorsConfig>) -> tower_http::cors::CorsLayer {
     let exposed = config
         .expose_headers
         .iter()
+        .filter(|value| !allow_credentials || *value != "*")
         .filter_map(|value| value.parse::<HeaderName>().ok())
         .collect::<Vec<_>>();
     if !exposed.is_empty() {
         layer = layer.expose_headers(exposed);
     }
-    if config.allow_credentials {
+    if allow_credentials {
         layer = layer.allow_credentials(true);
     }
     if let Some(seconds) = config.max_age_seconds {
@@ -2094,6 +2102,40 @@ mod tests {
         assert!(!response
             .headers()
             .contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn wildcard_cors_does_not_allow_credentials() {
+        use roze_http::{routing::get, Router};
+        use tower::ServiceExt as _;
+
+        for allow_origins in [vec![], vec!["https://app.example.com".into(), "*".into()]] {
+            let app = apply_common_with_config(
+                Router::new().route("/data", get(|| async { "ok" })),
+                CommonMiddlewareConfig {
+                    cors_config: Some(CorsConfig {
+                        allow_origins,
+                        allow_credentials: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            for method in ["GET", "OPTIONS"] {
+                let request = roze_http::http::Request::builder()
+                    .method(method)
+                    .uri("/data")
+                    .header("origin", "https://app.example.com")
+                    .header("access-control-request-method", "GET")
+                    .body(roze_http::body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.headers()["access-control-allow-origin"], "*");
+                assert!(!response
+                    .headers()
+                    .contains_key("access-control-allow-credentials"));
+            }
+        }
     }
 
     #[tokio::test]

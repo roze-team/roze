@@ -56,6 +56,7 @@ pub struct Field {
 pub struct RestRoute {
     pub handler: Option<String>,
     pub doc: Option<String>,
+    pub responses: RouteResponses,
     pub websocket: bool,
     pub maud: bool,
     pub middlewares: Vec<String>,
@@ -65,6 +66,38 @@ pub struct RestRoute {
     pub path: String,
     pub request: String,
     pub response: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteResponses {
+    pub status: Option<u16>,
+    pub descriptions: std::collections::BTreeMap<u16, String>,
+}
+
+impl RouteResponses {
+    pub fn status(&self) -> u16 {
+        self.status.unwrap_or(200)
+    }
+
+    pub fn description(&self) -> &str {
+        let fallback = if self.status() == 200 {
+            "OK"
+        } else {
+            "Response"
+        };
+        self.descriptions
+            .get(&self.status())
+            .map_or(fallback, String::as_str)
+    }
+}
+
+impl RestRoute {
+    pub fn documents_response_body(&self) -> bool {
+        !matches!(self.responses.status(), 100..=199 | 204 | 205 | 304)
+            && (self.responses.status.is_none()
+                || self.maud
+                || self.response != EMPTY_RESPONSE_TYPE)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,12 +138,13 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
     let mut rest_routes = Vec::new();
     let mut rpc_methods = Vec::new();
 
+    let source = strip_api_comments(source)?;
     let lines = source.lines().enumerate().collect::<Vec<_>>();
     let mut i = 0;
 
     while i < lines.len() {
         let (line_no, raw) = lines[i];
-        let line = strip_comment(raw).trim();
+        let line = raw.trim();
         i += 1;
 
         if line.is_empty() {
@@ -125,7 +159,7 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
             while i < lines.len() {
                 let (info_line_no, info_raw) = lines[i];
                 i += 1;
-                let info_line = strip_comment(info_raw).trim();
+                let info_line = info_raw.trim();
                 if info_line.is_empty() {
                     continue;
                 }
@@ -160,7 +194,7 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
         if is_block_start(line, "type") {
             while i < lines.len() {
                 let (type_line_no, type_raw) = lines[i];
-                let type_line = strip_comment(type_raw).trim();
+                let type_line = type_raw.trim();
                 i += 1;
 
                 if type_line.is_empty() {
@@ -189,6 +223,7 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                 service = Some(service_name);
                 let mut current_handler = None;
                 let mut current_doc = None;
+                let mut current_responses = RouteResponses::default();
                 let mut current_websocket = false;
                 let mut current_maud = false;
                 let mut current_middlewares: Vec<String> = Vec::new();
@@ -198,7 +233,7 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
 
                 while i < lines.len() {
                     let (svc_line_no, svc_raw) = lines[i];
-                    let svc_line = strip_comment(svc_raw).trim();
+                    let svc_line = svc_raw.trim();
                     i += 1;
 
                     if svc_line.is_empty() {
@@ -212,6 +247,11 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                         if service_server.is_none() {
                             service_server = current_server.clone();
                         }
+                        continue;
+                    }
+                    if is_block_start(svc_line, "@doc") {
+                        (current_doc, current_responses) =
+                            parse_doc_block(&lines, &mut i, svc_line_no)?;
                         continue;
                     }
                     if let Some(doc) = parse_annotation_arg(svc_line, "@doc") {
@@ -251,12 +291,15 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                         let mut method = parse_rpc_method(method, svc_line_no)?;
                         method.middlewares = std::mem::take(&mut current_middlewares);
                         method.permissions = std::mem::take(&mut current_permissions);
+                        current_doc = None;
+                        current_responses = RouteResponses::default();
                         rpc_methods.push(method);
                         continue;
                     }
                     if let Some(mut route) = parse_rest_route(svc_line, svc_line_no)? {
                         route.handler = current_handler.take();
                         route.doc = current_doc.take();
+                        route.responses = std::mem::take(&mut current_responses);
                         route.websocket = std::mem::take(&mut current_websocket);
                         route.maud = std::mem::take(&mut current_maud);
                         if route.websocket && route.maud {
@@ -406,6 +449,7 @@ fn parse_rest_route(line: &str, line_no: usize) -> Result<Option<RestRoute>, Par
     Ok(Some(RestRoute {
         handler: None,
         doc: None,
+        responses: RouteResponses::default(),
         websocket: false,
         maud: false,
         middlewares: Vec::new(),
@@ -424,7 +468,7 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
     while *i < lines.len() {
         let (line_no, raw) = lines[*i];
         *i += 1;
-        let line = strip_comment(raw).trim();
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
@@ -477,7 +521,7 @@ fn parse_fields_until_brace(
     while *i < lines.len() {
         let (field_line_no, field_raw) = lines[*i];
         *i += 1;
-        let field_line = strip_comment(field_raw).trim();
+        let field_line = field_raw.trim();
 
         if field_line.is_empty() {
             continue;
@@ -738,8 +782,91 @@ fn trim_wrapping_parens(input: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn strip_comment(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(left, _)| left)
+fn parse_doc_block(
+    lines: &[(usize, &str)],
+    index: &mut usize,
+    start_line: usize,
+) -> Result<(Option<String>, RouteResponses), ParseError> {
+    let mut doc = None;
+    let mut responses = RouteResponses::default();
+    while let Some(&(line_no, line)) = lines.get(*index) {
+        *index += 1;
+        let line = line.trim();
+        if line == ")" {
+            return Ok((doc, responses));
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return invalid(line_no, "expected `key: value` inside `@doc` block");
+        };
+        let value = trim_annotation_string(value);
+        match key.trim() {
+            "summary" | "description" => doc = Some(value.to_string()),
+            "respCode" => responses.status = parse_status_code(value),
+            "responses" => responses
+                .descriptions
+                .extend(value.split("<br>").filter_map(|entry| {
+                    let (code, description) = entry.split_once('-')?;
+                    Some((
+                        parse_status_code(code.trim())?,
+                        description.trim().to_string(),
+                    ))
+                })),
+            _ => {}
+        }
+    }
+    invalid(start_line, "unterminated `@doc` block")
+}
+
+fn parse_status_code(value: &str) -> Option<u16> {
+    value
+        .parse()
+        .ok()
+        .filter(|status| (100..=599).contains(status))
+}
+
+pub(crate) fn strip_api_comments(source: &str) -> Result<String, ParseError> {
+    let mut output = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut line = 0;
+    let mut quote = None;
+    let mut block_start = None;
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            line += 1;
+            output.push(ch);
+        } else if block_start.is_some() {
+            if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                block_start = None;
+            }
+        } else if let Some(delimiter) = quote {
+            output.push(ch);
+            if ch == '\\' && delimiter == '"' {
+                if let Some(escaped) = chars.next() {
+                    line += usize::from(escaped == '\n');
+                    output.push(escaped);
+                }
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '`') {
+            quote = Some(ch);
+            output.push(ch);
+        } else if ch == '/' && chars.next_if_eq(&'/').is_some() {
+            while chars.next_if(|ch| *ch != '\n').is_some() {}
+        } else if ch == '/' && chars.next_if_eq(&'*').is_some() {
+            block_start = Some(line);
+            output.push(' ');
+        } else {
+            output.push(ch);
+        }
+    }
+    if let Some(line) = block_start {
+        return invalid(line, "unterminated block comment");
+    }
+    Ok(output)
 }
 
 fn invalid<T>(line_no: usize, message: impl Into<String>) -> Result<T, ParseError> {
@@ -752,6 +879,14 @@ fn invalid<T>(line_no: usize, message: impl Into<String>) -> Result<T, ParseErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_count_lines_inside_block_comments() {
+        let error = parse_api("/* first\nsecond */\nservice orders\ninvalid").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidLine { line: 4, .. }));
+        let error = parse_api("service orders\n/* unfinished").unwrap_err();
+        assert!(matches!(error, ParseError::InvalidLine { line: 2, .. }));
+    }
 
     #[test]
     fn parses_service_types_routes_and_rpc() {

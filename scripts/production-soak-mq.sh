@@ -92,11 +92,22 @@ wait_for_kafka() {
     echo "Kafka container is not running" >&2
     return 1
   fi
-  for _ in $(seq 1 180); do
-    if docker exec "$KAFKA_CONTAINER" \
+  local deadline=$((SECONDS + 180))
+  local restarts=0
+  while (( SECONDS < deadline )); do
+    if timeout 8 docker exec "$KAFKA_CONTAINER" \
       kafka-topics --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1
     then
       return
+    fi
+    if [[ "$(docker inspect --format '{{.State.Status}}' "$KAFKA_CONTAINER")" == exited ]]; then
+      if (( restarts >= 3 )); then
+        break
+      fi
+      # After a hard stop, ZooKeeper can still hold the previous broker registration.
+      sleep 5
+      compose start kafka
+      restarts=$((restarts + 1))
     fi
     sleep 1
   done

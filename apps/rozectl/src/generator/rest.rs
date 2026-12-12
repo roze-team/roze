@@ -1310,13 +1310,24 @@ pub fn render_openapi(spec: &ApiSpec) -> String {
             out.push_str(&format!(".request_body({:?})", route.request));
         }
 
-        if route.maud {
-            out.push_str(
-                ".response_with_schema(\"200\", \"OK\", \"text/html\", Schema::string());\n",
-            );
+        let status = route.responses.status();
+        let description = route.responses.description();
+        for (code, description) in &route.responses.descriptions {
+            if *code != status {
+                out.push_str(&format!(".empty_response(\"{code}\", {description:?})"));
+            }
+        }
+        if !route.documents_response_body() {
+            out.push_str(&format!(
+                ".empty_response(\"{status}\", {description:?});\n"
+            ));
+        } else if route.maud {
+            out.push_str(&format!(
+                ".response_with_schema(\"{status}\", {description:?}, \"text/html\", Schema::string());\n",
+            ));
         } else {
             out.push_str(&format!(
-                ".response_with_schema(\"200\", \"OK\", \"application/json\", {{ let mut properties = BTreeMap::new(); properties.insert(\"code\".to_string(), Schema::integer(\"int32\")); properties.insert(\"msg\".to_string(), Schema::string()); properties.insert(\"data\".to_string(), Schema::reference({:?})); Schema::object(properties, vec![\"code\".to_string(), \"msg\".to_string(), \"data\".to_string()]) }});\n",
+                ".response_with_schema(\"{status}\", {description:?}, \"application/json\", {{ let mut properties = BTreeMap::new(); properties.insert(\"code\".to_string(), Schema::integer(\"int32\")); properties.insert(\"msg\".to_string(), Schema::string()); properties.insert(\"data\".to_string(), Schema::reference({:?})); Schema::object(properties, vec![\"code\".to_string(), \"msg\".to_string(), \"data\".to_string()]) }});\n",
                 route.response
             ));
         }

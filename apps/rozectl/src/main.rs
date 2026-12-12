@@ -504,6 +504,34 @@ enum ClientCommands {
         #[arg(short = 'o', long, alias = "o", default_value = "client.js")]
         out: PathBuf,
     },
+    /// Generate a mobile SDK from an API contract.
+    Mobile {
+        #[arg(value_enum)]
+        language: MobileSdk,
+        api: PathBuf,
+        #[arg(short = 'o', long, alias = "dir")]
+        out: PathBuf,
+        #[arg(long, default_value = "goctl")]
+        goctl: PathBuf,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        hostname: Option<String>,
+        #[arg(long)]
+        scheme: Option<String>,
+        #[arg(long)]
+        legacy: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MobileSdk {
+    #[value(alias = "kt")]
+    Kotlin,
+    Java,
+    Dart,
+    #[value(alias = "ios")]
+    Swift,
 }
 
 #[derive(Debug, Subcommand)]
@@ -575,6 +603,12 @@ enum RpcCommands {
     },
     Protoc {
         proto: PathBuf,
+        /// Generate a Rust library with Protobuf types and gRPC clients.
+        #[arg(long)]
+        client_only: bool,
+        /// Additional search directory for Protobuf imports. May be repeated.
+        #[arg(short = 'I', long = "proto-path", requires = "client_only")]
+        proto_paths: Vec<PathBuf>,
         #[arg(short = 'o', long, alias = "o", default_value = ".")]
         out: PathBuf,
         #[arg(long)]
@@ -603,6 +637,21 @@ enum RpcCommands {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum KubeCommands {
+    /// Generate a hardened Kubernetes CronJob manifest.
+    Job {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
+        schedule: String,
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(short = 'o', long, alias = "o", default_value = "deploy/cronjob.yaml")]
+        out: PathBuf,
+    },
     Deploy {
         #[arg(long)]
         name: String,
@@ -1297,6 +1346,37 @@ fn run() -> anyhow::Result<()> {
                     validate_api_for_generation(&api)?;
                     generator::write_js_client(&api, &out)?;
                 }
+                ClientCommands::Mobile { language: MobileSdk::Swift, api, out, goctl, package, hostname, scheme, legacy } => {
+                    anyhow::ensure!(goctl == Path::new("goctl") && hostname.is_none() && scheme.is_none() && !legacy,
+                        "Swift SDK generation accepts --out and --package");
+                    generator::write_swift_client(&api, &out, package.as_deref())?;
+                }
+                ClientCommands::Mobile { language, api, out, goctl, package, hostname, scheme, legacy } => {
+                    let mut options = Vec::new();
+                    if let Some(package) = package.as_deref() {
+                        anyhow::ensure!(matches!(language, MobileSdk::Kotlin), "--package is available for Kotlin SDKs");
+                        options.push("--pkg");
+                        options.push(package);
+                    }
+                    if hostname.is_some() || scheme.is_some() || legacy {
+                        anyhow::ensure!(matches!(language, MobileSdk::Dart), "--hostname, --scheme and --legacy are available for Dart SDKs");
+                        for (flag, value) in [("--hostname", hostname.as_deref()), ("--scheme", scheme.as_deref())] {
+                            if let Some(value) = value {
+                                options.extend([flag, value]);
+                            }
+                        }
+                        if legacy {
+                            options.push("--legacy");
+                        }
+                    }
+                    let command = match language {
+                        MobileSdk::Kotlin => "kt",
+                        MobileSdk::Java => "java",
+                        MobileSdk::Dart => "dart",
+                        MobileSdk::Swift => unreachable!("Swift SDK generation has its own command branch"),
+                    };
+                    generator::native::generate_goctl_sdk(&goctl, command, &api, &out, &options)?;
+                }
             },
             ApiCommands::Ts { api, dir, out } => {
                 validate_api_for_generation(&api)?;
@@ -1411,6 +1491,8 @@ fn run() -> anyhow::Result<()> {
             }
             RpcCommands::Protoc {
                 proto,
+                client_only,
+                proto_paths,
                 out,
                 force,
                 update,
@@ -1426,11 +1508,12 @@ fn run() -> anyhow::Result<()> {
                     remote.as_deref(),
                     branch.as_deref(),
                 )?;
-                generator::native::generate_rpc_from_proto(
-                    &proto,
-                    &out,
-                    options(force, update, roze_source),
-                )?;
+                let options = options(force, update, roze_source);
+                if client_only {
+                    generator::native::generate_rpc_client_from_proto(&proto, &proto_paths, &out, options.mode)?;
+                } else {
+                    generator::native::generate_rpc_from_proto(&proto, &out, options)?;
+                }
             }
             RpcCommands::Template { out, force } => {
                 let template = generator::template("rpc")?;
@@ -1733,6 +1816,9 @@ fn run() -> anyhow::Result<()> {
             run_dockerfile_validate(&validate_file)?;
         }
         Commands::Kube { command } => match command {
+            KubeCommands::Job { name, image, namespace, schedule, args, out } => {
+                generator::native::write_kube_job(generator::native::KubeJobOptions { name, image, namespace, schedule, args, out })?;
+            }
             KubeCommands::Deploy {
                 name,
                 image,
@@ -1961,6 +2047,7 @@ const GO_STYLE_LONG_FLAGS: &[&str] = &[
     "branch",
     "chart",
     "check",
+    "client-only",
     "collection",
     "db-kind",
     "db-url",
@@ -1976,6 +2063,7 @@ const GO_STYLE_LONG_FLAGS: &[&str] = &[
     "image",
     "kind",
     "multiple",
+    "name",
     "namespace",
     "no-backup",
     "orm",
@@ -1983,12 +2071,14 @@ const GO_STYLE_LONG_FLAGS: &[&str] = &[
     "plugin",
     "port",
     "path",
+    "proto-path",
     "remote",
     "replicas",
     "repo",
     "rev",
     "roze-source",
     "sample-size",
+    "schedule",
     "schema",
     "src",
     "style",
@@ -2670,7 +2760,26 @@ fn format_api_spec(spec: &parser::ApiSpec) -> String {
         if let Some(server) = &route.server {
             render_api_server_block(&mut out, server, "    ");
         }
-        if let Some(doc) = &route.doc {
+        if route.responses.status.is_some() || !route.responses.descriptions.is_empty() {
+            out.push_str("    @doc (\n");
+            if let Some(doc) = &route.doc {
+                out.push_str(&format!("        summary: \"{doc}\"\n"));
+            }
+            if let Some(status) = route.responses.status {
+                out.push_str(&format!("        respCode: \"{status}\"\n"));
+            }
+            if !route.responses.descriptions.is_empty() {
+                let descriptions = route
+                    .responses
+                    .descriptions
+                    .iter()
+                    .map(|(code, description)| format!("{code}-{description}"))
+                    .collect::<Vec<_>>()
+                    .join("<br>");
+                out.push_str(&format!("        responses: \"{descriptions}\"\n"));
+            }
+            out.push_str("    )\n");
+        } else if let Some(doc) = &route.doc {
             out.push_str(&format!("    @doc \"{}\"\n", doc));
         }
         for middleware in &route.middlewares {
@@ -3902,7 +4011,10 @@ fn validate_dockerfile_content(content: &str) -> Vec<String> {
         "CMD [\"/usr/local/bin/",
     ];
     for fragment in required {
-        if !content.contains(fragment) {
+        if !content.contains(fragment)
+            && !(fragment == "groupadd --system roze"
+                && content.contains("groupadd --system --gid 10001 roze"))
+        {
             issues.push(format!("Dockerfile is missing `{fragment}`"));
         }
     }
@@ -5648,6 +5760,22 @@ envFrom: []
             Commands::Rpc {
                 command: RpcCommands::Protoc { multiple: true, .. }
             }
+        ));
+
+        let rpc_client_only = parse([
+            "rozectl",
+            "rpc",
+            "protoc",
+            "user.proto",
+            "-client-only",
+            "-I",
+            "common",
+        ]);
+        assert!(matches!(
+            rpc_client_only.command,
+            Commands::Rpc {
+                command: RpcCommands::Protoc { client_only: true, proto_paths, .. }
+            } if proto_paths == [PathBuf::from("common")]
         ));
 
         let rpc_protoc_template = parse([

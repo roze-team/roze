@@ -321,7 +321,10 @@ impl NatsJetStream {
             .insert("roze-attempt".to_string(), attempt.to_string());
         let subject = self.config.subject_name(&message.subject);
         let payload = serde_json::to_vec(&message)?;
-        self.jetstream.publish(subject, payload.into()).await?;
+        self.jetstream
+            .publish(subject, payload.into())
+            .await?
+            .await?;
         self.published.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -340,13 +343,13 @@ impl NatsJetStream {
             }
         }
 
-        self.push_dead_letter(message.clone(), "nack_max_attempts_exceeded");
         if let Some(subject) = self.config.jetstream.dead_letter_subject.clone() {
-            let mut dead = message;
+            let mut dead = message.clone();
             dead.topic = subject;
             dead.attempt = 0;
             self.publish_nats(Self::from_mq_message(dead), 0).await?;
         }
+        self.push_dead_letter(message, "nack_max_attempts_exceeded");
         Ok(())
     }
 
@@ -428,7 +431,10 @@ impl NatsJetStream {
         let (sender, receiver) = broadcast::channel(self.config.jetstream.consumer_buffer.max(1));
         let broker = self.clone();
         tokio::spawn(async move {
-            while let Some(next) = messages.next().await {
+            while let Some(next) = tokio::select! {
+                _ = sender.closed() => None,
+                received = messages.next() => received,
+            } {
                 let Ok(js_message) = next else {
                     continue;
                 };
@@ -450,7 +456,7 @@ impl NatsJetStream {
                     let message = ack_message.clone();
                     Box::pin(async move {
                         message
-                            .ack()
+                            .double_ack()
                             .await
                             .map_err(|err| anyhow::anyhow!(err.to_string()))?;
                         broker.acked.fetch_add(1, Ordering::SeqCst);
@@ -469,17 +475,22 @@ impl NatsJetStream {
                     let message = nack_message.clone();
                     let mq_message = mq_for_nack.clone();
                     Box::pin(async move {
+                        broker.recover_message(mq_message).await?;
                         message
-                            .ack_with(async_nats::jetstream::AckKind::Nak(None))
+                            .double_ack()
                             .await
-                            .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-                        broker.recover_message(mq_message).await
+                            .map_err(|err| anyhow::anyhow!(err.to_string()))
                     })
                         as std::pin::Pin<
                             Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
                         >
                 });
-                let _ = sender.send(roze_mq::Delivery::external(mq_message, ack_fn, nack_fn));
+                if sender
+                    .send(roze_mq::Delivery::external(mq_message, ack_fn, nack_fn))
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         Ok(receiver)
@@ -734,6 +745,13 @@ mod tests {
             Some("order-1")
         );
         delivery.ack().await.expect("ack delivery");
+        assert!(broker
+            .publish(roze_mq::Message::new(
+                format!("no-stream-{suffix}"),
+                serde_json::json!({}),
+            ))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

@@ -14,21 +14,47 @@ pub fn empty() -> Body {
     crate::rest::empty_body()
 }
 
+/// Buffers at most the configured limit and stops polling at the first oversized frame.
 pub async fn to_bytes(body: Body, limit: usize) -> Result<Bytes, BodyError> {
-    let bytes = body.collect().await.map_err(BodyError::Body)?.to_bytes();
-    if bytes.len() > limit {
-        return Err(BodyError::LengthLimitExceeded {
-            limit,
-            actual: bytes.len(),
-        });
+    let mut body = body;
+    let mut first: Option<Bytes> = None;
+    let mut combined = bytes::BytesMut::new();
+    let mut length = 0usize;
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(BodyError::Body)?.into_data() else {
+            continue;
+        };
+        length = length.saturating_add(data.len());
+        if length > limit {
+            return Err(BodyError::LengthLimitExceeded {
+                limit,
+                actual: length,
+            });
+        }
+        if data.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.extend_from_slice(&data);
+        } else if let Some(initial) = first.take() {
+            combined.reserve(length);
+            combined.extend_from_slice(&initial);
+            combined.extend_from_slice(&data);
+        } else {
+            first = Some(data);
+        }
     }
-    Ok(bytes)
+    Ok(first.unwrap_or_else(|| combined.freeze()))
 }
 
 #[derive(Debug)]
 pub enum BodyError {
     Body(BoxError),
-    LengthLimitExceeded { limit: usize, actual: usize },
+    /// `actual` counts the bytes observed through the frame that exceeded the limit.
+    LengthLimitExceeded {
+        limit: usize,
+        actual: usize,
+    },
 }
 
 impl fmt::Display for BodyError {
@@ -54,6 +80,37 @@ impl Error for BodyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_over_limit_without_reading_the_next_frame() {
+        struct OversizedFrame(bool);
+
+        impl hyper::body::Body for OversizedFrame {
+            type Data = Bytes;
+            type Error = BoxError;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+                assert!(!self.0, "oversized body was polled again");
+                self.0 = true;
+                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                    b"large",
+                )))))
+            }
+        }
+        let err = to_bytes(OversizedFrame(false).boxed(), 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BodyError::LengthLimitExceeded {
+                limit: 4,
+                actual: 5
+            }
+        ));
+    }
 
     #[tokio::test]
     async fn to_bytes_collects_body_under_limit() {

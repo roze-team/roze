@@ -162,7 +162,9 @@ async fn http_to_two_grpc_hops_correlate_json_without_otlp() {
     .unwrap();
     config.logging = LoggingConfig {
         format: LogFormat::Json,
-        env_filter: Some("info,roze_http::router=debug,roze_rpc=debug,roze_middleware=debug".into()),
+        env_filter: Some(
+            "info,roze_http::router=debug,roze_rpc=debug,roze_middleware=debug".into(),
+        ),
         stdout: false,
         lossy: false,
         file: Some(LogFileConfig {

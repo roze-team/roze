@@ -1,21 +1,57 @@
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context};
+use sha2::{Digest, Sha256};
 
 use super::GenerateMode;
 
 static PLAN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+type ProjectSnapshot = BTreeMap<OsString, Entry>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Directory(ProjectSnapshot),
+    File([u8; 32]),
+    Other,
+}
+
+struct Change<'a> {
+    path: PathBuf,
+    before: Option<&'a Entry>,
+    after: Option<&'a Entry>,
+}
+
+struct AppliedChange<'a> {
+    change: &'a Change<'a>,
+    installed: bool,
+}
+
+#[derive(Debug)]
+struct ProjectLock(PathBuf);
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct GenerationPlan {
     target: PathBuf,
     workspace: PathBuf,
     staged: PathBuf,
+    original: Option<ProjectSnapshot>,
+    preserve_workspace: bool,
+    _lock: ProjectLock,
 }
 
 impl GenerationPlan {
@@ -29,6 +65,24 @@ impl GenerationPlan {
 
     fn prepare_inner(target: &Path, project_mode: Option<GenerateMode>) -> anyhow::Result<Self> {
         let target = absolute_target(target)?;
+        let parent = target
+            .parent()
+            .context("generation target has no parent directory")?;
+        let name = target
+            .file_name()
+            .context("generation target must name a project directory")?;
+        let lock_path = parent.join(format!(
+            ".rozectl-plan-lock-{}",
+            crate::gate::content_digest(name.as_encoded_bytes()),
+        ));
+        fs::create_dir(&lock_path).with_context(|| {
+            format!(
+                "failed to acquire generation lock {} for {}; another generation may be in progress",
+                lock_path.display(), target.display()
+            )
+        })?;
+        let lock = ProjectLock(lock_path);
+
         if target.exists()
             && project_mode == Some(GenerateMode::Create)
             && fs::read_dir(&target)
@@ -41,15 +95,6 @@ impl GenerationPlan {
                 target.display()
             );
         }
-
-        let parent = target
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = target
-            .file_name()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| std::ffi::OsStr::new("project"));
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -60,102 +105,184 @@ impl GenerationPlan {
             std::process::id()
         ));
         let staged = workspace.join(name);
-        fs::create_dir_all(&workspace).with_context(|| {
+        fs::create_dir(&workspace).with_context(|| {
             format!(
                 "failed to create generation workspace {}",
                 workspace.display()
             )
         })?;
-        if target.exists() {
-            copy_project(&target, &staged)?;
-        } else {
-            fs::create_dir_all(&staged)
-                .with_context(|| format!("failed to create {}", staged.display()))?;
-        }
-
-        Ok(Self {
+        let mut plan = Self {
             target,
             workspace,
             staged,
-        })
+            original: None,
+            preserve_workspace: false,
+            _lock: lock,
+        };
+        if plan.target.exists() {
+            copy_project(&plan.target, &plan.staged)?;
+            plan.original = Some(read_project(&plan.staged)?);
+        } else {
+            fs::create_dir_all(&plan.staged)
+                .with_context(|| format!("failed to create {}", plan.staged.display()))?;
+        }
+        Ok(plan)
     }
 
     pub(super) fn staged(&self) -> &Path {
         &self.staged
     }
 
-    pub(super) fn commit(self) -> anyhow::Result<()> {
-        let current_dir = std::env::current_dir().context("failed to read current directory")?;
-        let restore_relative = current_dir
-            .strip_prefix(&self.target)
-            .ok()
-            .map(Path::to_path_buf);
-        if restore_relative.is_some() {
-            std::env::set_current_dir(
-                self.target
-                    .parent()
-                    .context("generation target has no parent directory")?,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to leave generation target {} before commit",
+    pub(super) fn commit(mut self) -> anyhow::Result<()> {
+        let Some(original) = &self.original else {
+            if metadata_if_present(&self.target)?.is_some() {
+                bail!(
+                    "generation target appeared during generation: {}",
                     self.target.display()
-                )
-            })?;
-        }
-
-        let result = self.commit_project();
-        if let Some(relative) = restore_relative {
-            let restore = self.target.join(relative);
-            std::env::set_current_dir(&restore).with_context(|| {
-                format!(
-                    "failed to restore current directory {} after generation",
-                    restore.display()
-                )
-            })?;
-        }
-        result
-    }
-
-    fn commit_project(&self) -> anyhow::Result<()> {
-        let backup = self.workspace.join("previous");
-        if self.target.exists() {
-            fs::rename(&self.target, &backup).with_context(|| {
-                format!(
-                    "failed to move {} to generation backup {}",
-                    self.target.display(),
-                    backup.display()
-                )
-            })?;
-        }
-
-        if let Err(error) = fs::rename(&self.staged, &self.target) {
-            if backup.exists() {
-                fs::rename(&backup, &self.target).with_context(|| {
-                    format!(
-                        "failed to restore {} after generation commit error: {error}",
-                        self.target.display()
-                    )
-                })?;
+                );
             }
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to commit generated project {}",
-                    self.target.display()
-                )
-            });
-        }
+            return move_entry(&self.staged, &self.target);
+        };
+        let updated = read_project(&self.staged)?;
+        let mut changes = Vec::new();
+        collect_changes(Path::new(""), original, &updated, &mut changes);
 
-        if backup.exists() {
-            let _ = fs::remove_dir_all(&backup);
+        let mut backup = self.workspace.join("previous");
+        if backup == self.staged {
+            backup = self.workspace.join("recovery");
+        }
+        let mut applied = Vec::new();
+        for change in &changes {
+            if let Err(error) = self.apply_change(change, &backup, &mut applied) {
+                let failures = self.rollback(&backup, applied);
+                if failures.is_empty() {
+                    return Err(error);
+                }
+                self.preserve_workspace = true;
+                bail!(
+                    "{error:#}; generation rollback failed: {}; recovery files retained in {}",
+                    failures.join("; "),
+                    self.workspace.display(),
+                );
+            }
         }
         Ok(())
+    }
+
+    fn apply_change<'a>(
+        &self,
+        change: &'a Change<'a>,
+        backup: &Path,
+        applied: &mut Vec<AppliedChange<'a>>,
+    ) -> anyhow::Result<()> {
+        let target = self.target.join(&change.path);
+        for parent in target
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(&self.target))
+        {
+            if !fs::symlink_metadata(parent)
+                .with_context(|| format!("failed to inspect {}", parent.display()))?
+                .is_dir()
+            {
+                bail!(
+                    "generation path parent is no longer a directory: {}",
+                    parent.display()
+                );
+            }
+        }
+        let matches_original = match (metadata_if_present(&target)?, change.before) {
+            (None, None) => true,
+            (Some(metadata), Some(before)) => read_entry(&target, metadata.file_type())? == *before,
+            _ => false,
+        };
+        if !matches_original {
+            bail!(
+                "generation path changed or contains unmanaged entries: {}",
+                target.display()
+            );
+        }
+        if change.before.is_some() {
+            let saved = backup.join(&change.path);
+            let parent = saved
+                .parent()
+                .context("generation backup path has no parent")?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            move_entry(&target, &saved)?;
+        }
+        applied.push(AppliedChange {
+            change,
+            installed: false,
+        });
+        if change.after.is_some() {
+            move_entry(&self.staged.join(&change.path), &target)?;
+            applied
+                .last_mut()
+                .expect("just recorded the change")
+                .installed = true;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self, backup: &Path, applied: Vec<AppliedChange<'_>>) -> Vec<String> {
+        let mut failures = Vec::new();
+        for applied in applied.into_iter().rev() {
+            let path = &applied.change.path;
+            let target = self.target.join(path);
+            if applied.installed {
+                if let Err(error) = move_entry(&target, &self.staged.join(path)) {
+                    failures.push(format!("{error:#}"));
+                    continue;
+                }
+            }
+            if applied.change.before.is_some() {
+                if let Err(error) = move_entry(&backup.join(path), &target) {
+                    failures.push(format!("{error:#}"));
+                }
+            }
+        }
+        failures
     }
 }
 
 impl Drop for GenerationPlan {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.workspace);
+        if !self.preserve_workspace {
+            let _ = fs::remove_dir_all(&self.workspace);
+        }
+    }
+}
+
+fn collect_changes<'a>(
+    parent: &Path,
+    original: &'a ProjectSnapshot,
+    updated: &'a ProjectSnapshot,
+    changes: &mut Vec<Change<'a>>,
+) {
+    for (name, entry) in original {
+        let path = parent.join(name);
+        let after = updated.get(name);
+        match (entry, after) {
+            (Entry::Directory(before), Some(Entry::Directory(after))) => {
+                collect_changes(&path, before, after, changes);
+            }
+            (_, Some(after)) if entry == after => {}
+            _ => changes.push(Change {
+                path,
+                before: Some(entry),
+                after,
+            }),
+        }
+    }
+    for (name, entry) in updated {
+        if !original.contains_key(name) {
+            changes.push(Change {
+                path: parent.join(name),
+                before: None,
+                after: Some(entry),
+            });
+        }
     }
 }
 
@@ -167,20 +294,73 @@ fn copy_project(source: &Path, destination: &Path) -> anyhow::Result<()> {
     {
         let entry = entry?;
         let path = entry.path();
-        let name = entry.file_name();
         if should_skip(&path) {
             continue;
         }
-        let next = destination.join(name);
-        if path.is_dir() {
+        let next = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             copy_project(&path, &next)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             fs::copy(&path, &next).with_context(|| {
                 format!("failed to copy {} to {}", path.display(), next.display())
             })?;
         }
     }
     Ok(())
+}
+
+fn read_project(path: &Path) -> anyhow::Result<ProjectSnapshot> {
+    fs::read_dir(path)
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((
+                entry.file_name(),
+                read_entry(&entry.path(), entry.file_type()?)?,
+            ))
+        })
+        .collect()
+}
+
+fn metadata_if_present(path: &Path) -> anyhow::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn read_entry(path: &Path, file_type: fs::FileType) -> anyhow::Result<Entry> {
+    if file_type.is_dir() {
+        return read_project(path).map(Entry::Directory);
+    }
+    if !file_type.is_file() {
+        return Ok(Entry::Other);
+    }
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if count == 0 {
+            return Ok(Entry::File(digest.finalize().into()));
+        }
+        digest.update(&buffer[..count]);
+    }
+}
+
+fn move_entry(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    fs::rename(source, destination).with_context(|| {
+        format!(
+            "failed to move {} to {}",
+            source.display(),
+            destination.display()
+        )
+    })
 }
 
 fn should_skip(path: &Path) -> bool {
@@ -258,12 +438,24 @@ mod tests {
         fs::create_dir_all(&target).expect("create target");
         fs::write(target.join("application.txt"), "keep").expect("write application");
         fs::write(target.join("generated.txt"), "old").expect("write generated");
+        fs::create_dir_all(target.join(".git")).expect("create Git metadata directory");
+        fs::write(target.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write Git HEAD");
+        fs::create_dir_all(target.join("target")).expect("create build directory");
+        fs::write(target.join("target/cached"), "keep").expect("write build cache");
         fs::create_dir_all(target.join("target-assets")).expect("create application assets");
         fs::write(target.join("target-assets/logo.txt"), "keep").expect("write application asset");
 
         let plan = GenerationPlan::prepare(&target, GenerateMode::Update).expect("prepare");
         fs::write(plan.staged().join("generated.txt"), "new").expect("write staged");
         plan.commit().expect("commit");
+        assert_eq!(
+            fs::read_to_string(target.join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("target/cached")).unwrap(),
+            "keep"
+        );
 
         assert_eq!(
             fs::read_to_string(target.join("application.txt")).expect("read application"),
@@ -279,5 +471,53 @@ mod tests {
             "keep"
         );
         fs::remove_dir_all(target).expect("remove target");
+    }
+
+    #[test]
+    fn commit_preserves_worktree_pointer_and_new_unmanaged_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("worktree");
+        fs::create_dir(&target).unwrap();
+        let pointer = "gitdir: ../main/.git/worktrees/worktree\n";
+        fs::write(target.join(".git"), pointer).unwrap();
+        fs::write(target.join("obsolete.rs"), "obsolete").unwrap();
+
+        let plan = GenerationPlan::prepare(&target, GenerateMode::Update).unwrap();
+        assert!(GenerationPlan::prepare(&target, GenerateMode::Update).is_err());
+        fs::remove_file(plan.staged().join("obsolete.rs")).unwrap();
+        fs::write(plan.staged().join("generated.rs"), "new").unwrap();
+        fs::write(target.join("notes.md"), "added during generation").unwrap();
+        plan.commit().unwrap();
+
+        assert_eq!(fs::read_to_string(target.join(".git")).unwrap(), pointer);
+        assert_eq!(
+            fs::read_to_string(target.join("notes.md")).unwrap(),
+            "added during generation"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("generated.rs")).unwrap(),
+            "new"
+        );
+        assert!(!target.join("obsolete.rs").exists());
+        assert!(GenerationPlan::prepare(&target, GenerateMode::Update).is_ok());
+    }
+
+    #[test]
+    fn commit_rolls_back_when_a_generated_path_was_edited() {
+        let target = tempfile::tempdir().unwrap();
+        let first = target.path().join("a.rs");
+        let last = target.path().join("z.rs");
+        fs::write(&first, "original").unwrap();
+        fs::write(&last, "original").unwrap();
+
+        let plan = GenerationPlan::prepare(target.path(), GenerateMode::Update).unwrap();
+        fs::write(plan.staged().join("a.rs"), "generated").unwrap();
+        fs::write(plan.staged().join("z.rs"), "generated").unwrap();
+        fs::write(&last, "user edit").unwrap();
+
+        let error = plan.commit().unwrap_err().to_string();
+        assert!(error.contains("z.rs"), "{error}");
+        assert_eq!(fs::read_to_string(first).unwrap(), "original");
+        assert_eq!(fs::read_to_string(last).unwrap(), "user edit");
     }
 }

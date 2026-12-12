@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE="${ROZE_GATEWAY_SMOKE_DIR:-/tmp/roze-gateway-smoke}"
 GATEWAY_PORT="${ROZE_GATEWAY_SMOKE_PORT:-19081}"
 UPSTREAM_PORT="${ROZE_GATEWAY_SMOKE_UPSTREAM_PORT:-19082}"
-GATEWAY_BIN="$ROOT/target/debug/roze-gateway-app"
+GATEWAY_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug/roze-gateway-app"
 LOAD_REQUESTS="${ROZE_GATEWAY_SMOKE_LOAD_REQUESTS:-100}"
 LOAD_METRICS_FILE="${ROZE_GATEWAY_SMOKE_METRICS_FILE:-}"
 LOAD_LATENCIES="$BASE/load-latencies-us.txt"
@@ -272,20 +272,16 @@ governance: {}
 EOF_CONFIG
 
 cleanup() {
-  if [[ -n "${ws_pid:-}" ]]; then
-    kill "$ws_pid" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${events_pid:-}" ]]; then
-    kill "$events_pid" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${shed_pid:-}" ]]; then
-    kill "$shed_pid" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${gateway_pid:-}" ]]; then
-    kill "$gateway_pid" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${upstream_pid:-}" ]]; then
-    kill "$upstream_pid" >/dev/null 2>&1 || true
+  local pid pids=()
+  for pid in "${ws_pid:-}" "${events_pid:-}" "${shed_pid:-}" \
+    "${gateway_pid:-}" "${upstream_pid:-}"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" >/dev/null 2>&1 || true
+      pids+=("$pid")
+    fi
+  done
+  if (( ${#pids[@]} > 0 )); then
+    wait "${pids[@]}" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -306,15 +302,29 @@ require_status() {
 }
 
 cargo build -p roze-gateway-app
+if [[ ! -x "$GATEWAY_BIN" ]]; then
+  echo "gateway smoke binary is unavailable: $GATEWAY_BIN" >&2
+  exit 1
+fi
 
 node "$BASE/upstream.js" >"$BASE/upstream.out" 2>"$BASE/upstream.err" &
 upstream_pid=$!
+upstream_ready=false
 for _ in $(seq 1 50); do
   if grep -q "upstream listening" "$BASE/upstream.out"; then
+    upstream_ready=true
+    break
+  fi
+  if ! kill -0 "$upstream_pid" 2>/dev/null; then
     break
   fi
   sleep 0.1
 done
+if [[ "$upstream_ready" != true ]]; then
+  echo "gateway smoke upstream did not become ready" >&2
+  cat "$BASE/upstream.out" "$BASE/upstream.err" >&2
+  exit 1
+fi
 
 ROZE_CONFIG_PATH="$BASE/config.yaml" \
 ROZE_CONFIG_CENTER_APP="gateway-smoke" \
@@ -323,12 +333,22 @@ ROZE_CONFIG_CENTER_POLL_SECS=1 \
 ROZE_CONFIG_CENTER_DEBOUNCE_MS=50 \
 "$GATEWAY_BIN" >"$BASE/gateway.out" 2>"$BASE/gateway.err" &
 gateway_pid=$!
+gateway_ready=false
 for _ in $(seq 1 80); do
-  if curl -sS "http://127.0.0.1:$GATEWAY_PORT/rewrite" >/dev/null 2>&1; then
+  if curl -fsS --max-time 1 "http://127.0.0.1:$GATEWAY_PORT/rewrite" >/dev/null 2>&1; then
+    gateway_ready=true
+    break
+  fi
+  if ! kill -0 "$gateway_pid" 2>/dev/null; then
     break
   fi
   sleep 0.1
 done
+if [[ "$gateway_ready" != true ]]; then
+  echo "gateway smoke server did not become ready" >&2
+  cat "$BASE/gateway.out" "$BASE/gateway.err" >&2
+  exit 1
+fi
 
 require_status 200 "http://127.0.0.1:$GATEWAY_PORT/rewrite"
 grep -q '"route":"rewritten"' "$BASE/response.json"

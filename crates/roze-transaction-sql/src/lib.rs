@@ -8,10 +8,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use roze_transaction::{OutboxMessage, OutboxStatus, OutboxStore, TransactionalOutbox};
+use roze_transaction::{
+    OutboxMessage, OutboxSettlement, OutboxStatus, OutboxStore, TransactionalOutbox,
+};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbBackend,
-    QueryResult, Statement, TransactionTrait, Value,
+    QueryResult, SqlErr, Statement, TransactionTrait, Value,
 };
 use tokio::sync::Notify;
 
@@ -160,25 +162,28 @@ impl SqlOutboxStore {
     where
         C: ConnectionTrait,
     {
-        let placeholders = placeholders(self.backend, 11);
-        let conflict = match self.backend {
-            DbBackend::Postgres => " ON CONFLICT (id) DO NOTHING",
-            DbBackend::MySql => " ON DUPLICATE KEY UPDATE id = id",
-            _ => unreachable!("backend validated by constructor"),
-        };
-        let sql = format!(
-            "INSERT INTO {} ({COLUMNS}) VALUES ({}){conflict}",
-            self.config.table,
-            placeholders.join(", ")
-        );
         let result = connection
             .execute(Statement::from_sql_and_values(
                 self.backend,
-                sql,
+                insert_sql(&self.config.table, self.backend),
                 encode_message(message)?,
             ))
-            .await?;
-        let inserted = result.rows_affected() == 1;
+            .await;
+        let inserted = match result {
+            Ok(result) => result.rows_affected() == 1,
+            Err(error)
+                if self.backend == DbBackend::MySql
+                    && matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) =>
+            {
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.record_enqueue(inserted);
+        Ok(inserted)
+    }
+
+    fn record_enqueue(&self, inserted: bool) {
         roze_metrics::record_outbox_event(
             driver_name(self.backend),
             if inserted { "enqueued" } else { "duplicate" },
@@ -186,7 +191,6 @@ impl SqlOutboxStore {
         if inserted {
             self.notifier.notify_one();
         }
-        Ok(inserted)
     }
 
     /// Enqueues messages through a Toasty executor. Passing a
@@ -204,12 +208,12 @@ impl SqlOutboxStore {
         ensure_toasty_backend(self.backend, placeholder)?;
 
         for message in messages {
-            let sql = toasty_insert_sql(&self.config.table, self.backend);
+            let sql = insert_sql(&self.config.table, self.backend);
             let attempts =
                 i32::try_from(message.attempts).context("outbox attempts exceeds SQL INTEGER")?;
             let next_attempt = message.next_attempt_millis.map(millis_to_i64).transpose()?;
             let lease_until = message.lease_until_millis.map(millis_to_i64).transpose()?;
-            let affected = toasty::sql::statement(sql)
+            let result = toasty::sql::statement(sql)
                 .bind_typed(message.id.clone(), toasty::schema::db::Type::Text)
                 .bind_typed(message.topic.clone(), toasty::schema::db::Type::Text)
                 .bind_typed(message.key.clone(), toasty::schema::db::Type::Text)
@@ -234,16 +238,15 @@ impl SqlOutboxStore {
                 .bind_typed(lease_until, toasty::schema::db::Type::Integer(8))
                 .bind_typed(message.last_error.clone(), toasty::schema::db::Type::Text)
                 .exec(executor)
-                .await
-                .context("failed to enqueue Toasty SQL outbox message")?;
-            let inserted = affected == 1;
-            roze_metrics::record_outbox_event(
-                driver_name(self.backend),
-                if inserted { "enqueued" } else { "duplicate" },
-            );
-            if inserted {
-                self.notifier.notify_one();
-            }
+                .await;
+            let inserted = match result.context("failed to enqueue Toasty SQL outbox message") {
+                Ok(affected) => affected == 1,
+                Err(error) if self.backend == DbBackend::MySql && is_mysql_duplicate(&error) => {
+                    false
+                }
+                Err(error) => return Err(error),
+            };
+            self.record_enqueue(inserted);
         }
         Ok(())
     }
@@ -278,23 +281,33 @@ impl OutboxStore for SqlOutboxStore {
         limit: usize,
         lease_until_millis: u64,
     ) -> Result<Vec<OutboxMessage>> {
+        anyhow::ensure!(
+            lease_until_millis > now_millis,
+            "outbox lease must end after claim time"
+        );
         let transaction = self.database.begin().await?;
         let now = millis_to_i64(now_millis)?;
         let limit = limit.clamp(1, 10_000) as i64;
+        let max_attempts = i64::from(self.config.max_attempts);
         let (sql, values) = match self.backend {
             DbBackend::Postgres => (
                 format!(
-                    "SELECT {COLUMNS} FROM {} WHERE ((status IN ('pending', 'failed') AND (next_attempt_millis IS NULL OR next_attempt_millis <= $1)) OR (status = 'publishing' AND (lease_until_millis IS NULL OR lease_until_millis <= $1))) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $2",
-                    self.config.table
-                ),
-                vec![Value::BigInt(Some(now)), Value::BigInt(Some(limit))],
-            ),
-            DbBackend::MySql => (
-                format!(
-                    "SELECT {COLUMNS} FROM {} WHERE ((status IN ('pending', 'failed') AND (next_attempt_millis IS NULL OR next_attempt_millis <= ?)) OR (status = 'publishing' AND (lease_until_millis IS NULL OR lease_until_millis <= ?))) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT ?",
+                    "SELECT {COLUMNS} FROM {} WHERE attempts < $2 AND ((status IN ('pending', 'failed') AND (next_attempt_millis IS NULL OR next_attempt_millis <= $1)) OR (status = 'publishing' AND (lease_until_millis IS NULL OR lease_until_millis <= $1))) ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED",
                     self.config.table
                 ),
                 vec![
+                    Value::BigInt(Some(now)),
+                    Value::BigInt(Some(max_attempts)),
+                    Value::BigInt(Some(limit)),
+                ],
+            ),
+            DbBackend::MySql => (
+                format!(
+                    "SELECT {COLUMNS} FROM {} WHERE attempts < ? AND ((status IN ('pending', 'failed') AND (next_attempt_millis IS NULL OR next_attempt_millis <= ?)) OR (status = 'publishing' AND (lease_until_millis IS NULL OR lease_until_millis <= ?))) ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED",
+                    self.config.table
+                ),
+                vec![
+                    Value::BigInt(Some(max_attempts)),
                     Value::BigInt(Some(now)),
                     Value::BigInt(Some(now)),
                     Value::BigInt(Some(limit)),
@@ -406,6 +419,66 @@ impl OutboxStore for SqlOutboxStore {
         );
         Ok(())
     }
+
+    async fn settle_claim(
+        &self,
+        claim: &OutboxMessage,
+        outcome: OutboxSettlement<'_>,
+    ) -> Result<bool> {
+        let Some(lease) = claim.lease_until_millis else {
+            return Ok(false);
+        };
+        let (status, attempts, next_attempt, last_error, metric) = match outcome {
+            OutboxSettlement::Published => ("published", claim.attempts, None, None, "published"),
+            OutboxSettlement::Failed {
+                error,
+                next_attempt_millis,
+            } => {
+                let attempts = claim.attempts.saturating_add(1);
+                if attempts >= self.config.max_attempts {
+                    ("failed", attempts, None, Some(error), "dead_lettered")
+                } else {
+                    (
+                        "failed",
+                        attempts,
+                        next_attempt_millis,
+                        Some(error),
+                        "failed",
+                    )
+                }
+            }
+        };
+        let [status_bind, attempts_bind, next_bind, error_bind, id_bind, lease_bind] =
+            placeholders(self.backend, 6)
+                .try_into()
+                .expect("six placeholders");
+        let sql = format!(
+            "UPDATE {} SET status = {status_bind}, attempts = {attempts_bind}, next_attempt_millis = {next_bind}, last_error = {error_bind}, lease_until_millis = NULL WHERE id = {id_bind} AND lease_until_millis = {lease_bind} AND status = 'publishing'",
+            self.config.table
+        );
+        let affected = self
+            .database
+            .execute(Statement::from_sql_and_values(
+                self.backend,
+                sql,
+                [
+                    status.to_owned().into(),
+                    Value::Int(Some(
+                        i32::try_from(attempts).context("outbox attempts exceeds SQL INTEGER")?,
+                    )),
+                    Value::BigInt(next_attempt.map(millis_to_i64).transpose()?),
+                    last_error.map(str::to_owned).into(),
+                    claim.id.clone().into(),
+                    Value::BigInt(Some(millis_to_i64(lease)?)),
+                ],
+            ))
+            .await?
+            .rows_affected();
+        if affected > 0 {
+            roze_metrics::record_outbox_event(driver_name(self.backend), metric);
+        }
+        Ok(affected > 0)
+    }
 }
 
 #[async_trait]
@@ -492,16 +565,26 @@ fn ensure_toasty_backend(backend: DbBackend, placeholder: toasty::SqlPlaceholder
     Ok(())
 }
 
-fn toasty_insert_sql(table: &str, backend: DbBackend) -> String {
+fn insert_sql(table: &str, backend: DbBackend) -> String {
     let conflict = match backend {
         DbBackend::Postgres => " ON CONFLICT (id) DO NOTHING",
-        DbBackend::MySql => " ON DUPLICATE KEY UPDATE id = id",
+        // CLIENT_FOUND_ROWS makes a no-op duplicate update report one affected row.
+        DbBackend::MySql => "",
         _ => unreachable!("backend validated by constructor"),
     };
     format!(
         "INSERT INTO {table} ({COLUMNS}) VALUES ({}){conflict}",
         placeholders(backend, 11).join(", ")
     )
+}
+
+fn is_mysql_duplicate(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<mysql_async::Error>(),
+            Some(mysql_async::Error::Server(error)) if error.code == 1062
+        )
+    })
 }
 
 fn one_value(backend: DbBackend, value: Value) -> (String, Vec<Value>) {
@@ -598,12 +681,12 @@ mod tests {
 
     #[test]
     fn toasty_outbox_uses_backend_placeholders_and_rejects_mismatches() {
-        let postgres = toasty_insert_sql("tenant_outbox", DbBackend::Postgres);
+        let postgres = insert_sql("tenant_outbox", DbBackend::Postgres);
         assert!(postgres.contains("VALUES ($1, $2, $3"));
         assert!(postgres.ends_with("ON CONFLICT (id) DO NOTHING"));
-        let mysql = toasty_insert_sql("tenant_outbox", DbBackend::MySql);
+        let mysql = insert_sql("tenant_outbox", DbBackend::MySql);
         assert!(mysql.contains("VALUES (?, ?, ?"));
-        assert!(mysql.ends_with("ON DUPLICATE KEY UPDATE id = id"));
+        assert!(!mysql.contains("ON DUPLICATE KEY"));
 
         assert!(
             ensure_toasty_backend(DbBackend::Postgres, toasty::SqlPlaceholder::DollarNumber)
@@ -661,23 +744,31 @@ mod tests {
             store.claim_pending(1_000, 1, 2_000),
             peer.claim_pending(1_000, 1, 2_000)
         );
-        assert_eq!(
-            left.expect("left claim").len() + right.expect("right claim").len(),
-            1
-        );
+        let mut initial_claims = left.expect("left claim");
+        initial_claims.extend(right.expect("right claim"));
+        assert_eq!(initial_claims.len(), 1);
 
         // A consumer that fails before marking completion leaves the lease
         // recoverable rather than incorrectly publishing the message.
-        assert!(
-            peer.claim_pending(2_001, 1, 3_000)
-                .await
-                .expect("lease recovery")
-                .len()
-                == 1
-        );
-        peer.mark_failed(&message.id, "consumer transaction rolled back", Some(4_000))
+        let recovered = peer
+            .claim_pending(2_001, 1, 3_000)
             .await
-            .expect("mark failed");
+            .expect("lease recovery");
+        assert_eq!(recovered.len(), 1);
+        assert!(!store
+            .settle_claim(&initial_claims[0], OutboxSettlement::Published)
+            .await
+            .expect("stale claim settlement"));
+        assert!(peer
+            .settle_claim(
+                &recovered[0],
+                OutboxSettlement::Failed {
+                    error: "consumer transaction rolled back",
+                    next_attempt_millis: Some(4_000),
+                }
+            )
+            .await
+            .expect("mark failed"));
         assert!(peer
             .claim_pending(3_999, 1, 5_000)
             .await
@@ -696,6 +787,50 @@ mod tests {
                 .status,
             OutboxStatus::Published
         );
+        let dead_letter = OutboxMessage::new(
+            format!("{table}-dead-letter"),
+            "captcha.verified",
+            "dead-letter",
+            serde_json::json!({}),
+        );
+        assert!(store
+            .enqueue(dead_letter.clone())
+            .await
+            .expect("enqueue dead letter"));
+        for (now, next_attempt) in [(6_000, 7_000), (7_000, 8_000)] {
+            let claimed = peer.claim_pending(now, 10, now + 500).await.expect("claim");
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].id, dead_letter.id);
+            peer.mark_failed(&dead_letter.id, "publish failed", Some(next_attempt))
+                .await
+                .expect("mark failed");
+        }
+        let listed = store
+            .list_dead_letters(10)
+            .await
+            .expect("list dead letters");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, dead_letter.id);
+        assert_eq!(listed[0].attempts, 2);
+        assert!(peer
+            .claim_pending(9_000, 10, 10_000)
+            .await
+            .expect("claim after exhaustion")
+            .is_empty());
+        assert!(store
+            .replay_dead_letter(&dead_letter.id)
+            .await
+            .expect("replay dead letter"));
+        let replayed = peer
+            .claim_pending(9_000, 10, 10_000)
+            .await
+            .expect("claim after replay");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].id, dead_letter.id);
+        assert_eq!(replayed[0].attempts, 0);
+        peer.mark_published(&dead_letter.id)
+            .await
+            .expect("mark replay published");
 
         let transaction = database.begin().await.expect("begin");
         let transactional = OutboxMessage::new(
@@ -735,6 +870,19 @@ mod tests {
             .enqueue_in_transaction(&mut transaction, std::slice::from_ref(&toasty_committed))
             .await
             .expect("enqueue in Toasty transaction");
+        tokio::time::timeout(std::time::Duration::from_secs(1), store.notifier.notified())
+            .await
+            .expect("initial Toasty enqueue notifies the relay");
+        store
+            .enqueue_in_transaction(&mut transaction, std::slice::from_ref(&toasty_committed))
+            .await
+            .expect("duplicate enqueue in the same Toasty transaction");
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            store.notifier.notified()
+        )
+        .await
+        .is_err());
         transaction
             .commit()
             .await

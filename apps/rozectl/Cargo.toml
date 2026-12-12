@@ -7,9 +7,11 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+protox = "0.10.0"
 thiserror.workspace = true
 toml_edit.workspace = true
 tokio.workspace = true
+tonic-prost-build.workspace = true
 reqwest.workspace = true
 roze-ent = { git = "https://github.com/roze-team/roze-ent.git", rev = "c5a545cc90e61b7538c1e8a67c615fe657253f50" }
 roze-middleware = { path = "../../crates/roze-middleware" }

@@ -49,6 +49,13 @@ Runtime behavior:
 - Watch records `mod_revision` or header `revision`.
 - Reconnect resumes from `last_revision + 1` when possible.
 - If native watch is unavailable or the stream closes, Config Center falls back to polling.
+- A single watch event is enough to apply a changed snapshot after the debounce
+  interval. A newer snapshot received during that interval replaces the pending value.
+- Config Center reads a snapshot at the start of an Etcd watch and subscribes
+  from the following revision. If Etcd has compacted the required history,
+  the watcher reads a fresh snapshot and subscribes from its revision.
+- Dropping the last `ConfigCenter` handle cancels its polling or native watch.
+  An Etcd watch also closes its connection and stops reconnecting when its receiver is dropped.
 - Poll interval defaults to 5 seconds and can be overridden with `ROZE_CONFIG_CENTER_POLL_SECS`.
 
 ## Reload Semantics

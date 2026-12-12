@@ -199,18 +199,19 @@ impl JobScheduler {
             Schedule::Once => self.spawn_once_with_governance(job, policy).await,
             Schedule::After(delay) => {
                 let job = Arc::new(job);
-                let handle = tokio::spawn(async move {
+                let mut handles = self.handles.lock().await;
+                handles.push(tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
                     if let Err(err) = execute_governed_job(job.as_ref(), policy.as_ref()).await {
                         tracing::warn!(job = job.name(), error = %err, "job execution failed");
                     }
-                });
-                self.handles.lock().await.push(handle);
+                }));
                 Ok(())
             }
             Schedule::Every(interval) => {
                 let job = Arc::new(job);
-                let handle = tokio::spawn(async move {
+                let mut handles = self.handles.lock().await;
+                handles.push(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(interval);
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
@@ -220,17 +221,22 @@ impl JobScheduler {
                             tracing::warn!(job = job.name(), error = %err, "job execution failed");
                         }
                     }
-                });
-                self.handles.lock().await.push(handle);
+                }));
                 Ok(())
             }
         }
     }
 
+    /// Cancels scheduled background jobs and waits for them to stop.
     pub async fn shutdown(&self) {
         let mut handles = self.handles.lock().await;
-        for handle in handles.drain(..) {
+        for handle in handles.iter() {
             handle.abort();
+        }
+        while let Some(handle) = handles.last_mut() {
+            // Keep unjoined handles available if this shutdown future is dropped.
+            let _ = handle.await;
+            handles.pop();
         }
     }
 }
@@ -473,6 +479,41 @@ mod tests {
             .await
             .expect("schedule");
         scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_running_job_to_release_resources() {
+        let scheduler = JobScheduler::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (completion, mut released) = tokio::sync::oneshot::channel::<()>();
+        let completion = std::sync::Mutex::new(Some(completion));
+        let job = boxed_job("shutdown-test", {
+            let started = Arc::clone(&started);
+            move || {
+                let started = Arc::clone(&started);
+                let completion = completion.lock().unwrap().take().unwrap();
+                async move {
+                    let _completion = completion;
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        });
+        scheduler
+            .spawn(job, Schedule::After(Duration::ZERO))
+            .await
+            .expect("schedule");
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("job should start");
+
+        scheduler.shutdown().await;
+
+        assert_eq!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
     }
 
     #[tokio::test]

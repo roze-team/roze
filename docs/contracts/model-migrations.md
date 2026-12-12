@@ -21,10 +21,18 @@ The compatibility entry points `apply_sqlite_migrations`,
 `apply_postgres_migrations`, and `apply_mysql_migrations` use this same sorted,
 drift-checked plan executor; they are not a separate best-effort execution path.
 
-Plan execution applies every SQL statement and matching ledger update in one
-database transaction. The returned `MigrationPlan` is serializable and may be
-stored as CI/release evidence or presented as a dry-run artifact before calling
-an `execute_*_plan` function.
+SQLite and PostgreSQL apply the plan and ledger changes in one transaction.
+MySQL serializes executions with a database-scoped lock and records each
+pending step before running SQL. It then updates the ledger and clears the
+pending marker in one transaction. MySQL DDL can commit independently.
+
+If a MySQL step is interrupted, inspect `roze_migration_in_progress`, check
+the schema, and complete or reverse any partial changes. Call
+`resolve_mysql_interrupted_step` with the original
+`MigrationStep` and `SqlApplied` to update the ledger or `SqlNotApplied` to
+allow a retry. Run migrations again to continue the plan.
+
+The returned `MigrationPlan` can be serialized for CI evidence and dry runs.
 
 Rollback target `0` removes all applied migrations. Any other target retains
 that version and rolls back later versions. Production migrations should supply

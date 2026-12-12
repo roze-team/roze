@@ -56,7 +56,11 @@ host_port() {
 
 cleanup() {
   if [[ "$KEEP_STACK" != "1" ]]; then
-    compose down --remove-orphans
+    local flags=(--remove-orphans)
+    if [[ -n "$COMPOSE_PROJECT" && "${ROZE_REFERENCE_REMOVE_VOLUMES:-0}" == "1" ]]; then
+      flags+=(--volumes)
+    fi
+    compose down "${flags[@]}"
   fi
 }
 finalize() {
@@ -96,11 +100,28 @@ wait_until() {
 
 expect_failure() {
   local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then
-    echo "expected failure while $description" >&2
+  local expected_status="$2"
+  local expected_output="$3"
+  local output status=0
+  shift 3
+  output="$("$@" 2>&1)" || status=$?
+  if [[ "$status" != "$expected_status" ]] || ! grep -Eq -- "$expected_output" <<<"$output"; then
+    printf 'Unexpected result while %s (exit %s, expected %s and output matching %s)\n%s\n' \
+      "$description" "$status" "$expected_status" "$expected_output" "$output" >&2
     return 1
   fi
+}
+
+expect_disconnected() {
+  expect_failure "$1" 7 '^curl: \(7\)' \
+    curl -fsS --noproxy '*' --connect-timeout 5 --max-time 10 "$2" </dev/null
+}
+
+expect_disconnected_test() {
+  local description="$1" port="$2" package="$3" test="$4" operation="$5"
+  expect_disconnected "$description" "telnet://127.0.0.1:$port" || return 1
+  expect_failure "$description" 101 "^${operation}: " \
+    timeout 60 cargo test --color never -p "$package" --lib "$test" -- --ignored --exact
 }
 
 compose up -d \
@@ -147,6 +168,8 @@ export ROZE_TEST_S3_ACCESS_KEY="minioadmin"
 export ROZE_TEST_S3_SECRET_KEY="minioadmin"
 export ROZECTL_TEST_POSTGRES_URL="postgres://postgres:postgres@127.0.0.1:${POSTGRES_PORT}/roze"
 export ROZECTL_TEST_MYSQL_URL="mysql://root:root@127.0.0.1:${MYSQL_PORT}/roze"
+export ROZE_TEST_POSTGRES_URL="$ROZECTL_TEST_POSTGRES_URL"
+export ROZE_TEST_MYSQL_URL="$ROZECTL_TEST_MYSQL_URL"
 
 compose exec -T mysql \
   mysql -uroot -proot -e 'DROP DATABASE IF EXISTS roze; CREATE DATABASE roze;'
@@ -168,7 +191,7 @@ compose exec -T mysql mysql -uroot -proot roze -Nse \
   grep -F 'outbox_events'
 compose exec -T mysql mysql -uroot -proot roze -e \
   "INSERT INTO inbox_events (consumer, event_id) VALUES ('reference', 'event-1');"
-expect_failure "a duplicate inbox event is inserted" \
+expect_failure "a duplicate inbox event is inserted" 1 'ERROR 1062 \(23000\)' \
   compose exec -T mysql mysql -uroot -proot roze -e \
     "INSERT INTO inbox_events (consumer, event_id) VALUES ('reference', 'event-1');"
 
@@ -180,10 +203,14 @@ cargo test -p roze-rpc consul_registry_registers_discovers_and_deregisters_again
 cargo test -p roze-gateway gateway_routes_and_recovers_through_real_etcd_registry -- --ignored --nocapture
 cargo test -p roze-gateway gateway_routes_and_recovers_through_real_consul_registry -- --ignored --nocapture
 ROZE_GATEWAY_REGISTRY_MANAGE_STACK=0 \
+ROZE_GATEWAY_REGISTRY_COMPOSE_FILE="$COMPOSE_FILE" \
+ROZE_GATEWAY_REGISTRY_COMPOSE_PROJECT="$COMPOSE_PROJECT" \
+ROZE_GATEWAY_CONSUL_HEALTH_URL="$ROZE_TEST_CONSUL_ENDPOINT" \
 ROZE_GATEWAY_REGISTRY_RECOVERY_SECONDS=30 \
 ROZE_GATEWAY_REGISTRY_FAULT_INTERVAL_SECONDS=60 \
   bash scripts/gateway-registry-recovery.sh 30
 cargo test -p roze-config etcd_subscriber_reads_and_watches_real_service -- --ignored --nocapture
+cargo test -p roze-transaction-sql claim_restart_and_transaction_evidence -- --ignored --nocapture
 cargo test -p roze-report sqlite_catalog_enforces_tenant_queries_and_renders_real_exports -- --nocapture
 bash scripts/model-parity-gate.sh postgres
 bash scripts/model-parity-gate.sh mysql
@@ -243,32 +270,32 @@ curl -fsS -X DELETE "http://127.0.0.1:${MEILISEARCH_PORT}/indexes/roze-reference
   -H 'Authorization: Bearer roze_meili_master_key' >/dev/null
 
 compose stop redis
-expect_failure "Redis is disconnected" \
-  timeout 60 cargo test -p roze-redis redis_round_trip_against_real_service -- --ignored
+expect_disconnected_test "Redis is disconnected" "$REDIS_PORT" roze-redis \
+  tests::redis_round_trip_against_real_service 'write Redis value'
 compose start redis
 wait_until "Redis recovery" compose exec -T redis redis-cli ping
 cargo test -p roze-redis redis_round_trip_against_real_service -- --ignored --nocapture
 
 compose stop nats
-expect_failure "NATS is disconnected" \
-  timeout 60 cargo test -p roze-nats jetstream_round_trip_against_real_service -- --ignored
+expect_disconnected_test "NATS is disconnected" "$NATS_PORT" roze-nats \
+  tests::jetstream_round_trip_against_real_service 'connect NATS JetStream'
 compose start nats
 wait_until "NATS recovery" bash -c "</dev/tcp/127.0.0.1/${NATS_PORT}"
 cargo test -p roze-nats jetstream_round_trip_against_real_service -- --ignored --nocapture
 
 compose stop etcd
-expect_failure "Etcd is disconnected" \
-  timeout 60 cargo test -p roze-rpc etcd_registry_registers_discovers_and_deregisters_against_real_service -- --ignored
-expect_failure "Config Center Etcd subscriber is disconnected" \
-  timeout 60 cargo test -p roze-config etcd_subscriber_reads_and_watches_real_service -- --ignored
+expect_disconnected_test "Etcd is disconnected" "$ETCD_PORT" roze-rpc \
+  registry::tests::etcd_registry_registers_discovers_and_deregisters_against_real_service 'register'
+expect_disconnected_test "Config Center Etcd subscriber is disconnected" "$ETCD_PORT" roze-config \
+  config_center::tests::etcd_subscriber_reads_and_watches_real_service 'write initial Etcd config'
 compose start etcd
 wait_until "Etcd recovery" compose exec -T etcd etcdctl endpoint health
 cargo test -p roze-rpc etcd_registry_registers_discovers_and_deregisters_against_real_service -- --ignored --nocapture
 cargo test -p roze-config etcd_subscriber_reads_and_watches_real_service -- --ignored --nocapture
 
 compose stop consul
-expect_failure "Consul is disconnected" \
-  timeout 60 cargo test -p roze-gateway gateway_routes_and_recovers_through_real_consul_registry -- --ignored
+expect_disconnected_test "Consul is disconnected" "$CONSUL_PORT" roze-gateway \
+  tests::gateway_routes_and_recovers_through_real_consul_registry 'register gateway upstream'
 compose start consul
 wait_until "Consul recovery" curl -fsS "http://127.0.0.1:${CONSUL_PORT}/v1/status/leader"
 cargo test -p roze-gateway gateway_routes_and_recovers_through_real_consul_registry -- --ignored --nocapture
@@ -278,27 +305,25 @@ cargo test -p roze-gateway gateway_routes_and_recovers_through_real_consul_regis
 # the real-dependency script so a green compile cannot be mistaken for
 # database/search recovery evidence.
 compose stop postgres
-expect_failure "PostgreSQL is disconnected" \
-  bash -c "</dev/tcp/127.0.0.1/${POSTGRES_PORT}"
+expect_disconnected "PostgreSQL is disconnected" "telnet://127.0.0.1:${POSTGRES_PORT}"
 compose start postgres
 wait_until "PostgreSQL recovery" compose exec -T postgres pg_isready -U postgres -d roze
 
 compose stop mysql
-expect_failure "MySQL is disconnected" \
-  bash -c "</dev/tcp/127.0.0.1/${MYSQL_PORT}"
+expect_disconnected "MySQL is disconnected" "telnet://127.0.0.1:${MYSQL_PORT}"
 compose start mysql
 wait_until "MySQL recovery" compose exec -T mysql mysqladmin ping -h 127.0.0.1 -uroot -proot
 
 compose stop elasticsearch
-expect_failure "Elasticsearch is disconnected" \
-  curl -fsS "http://127.0.0.1:${ELASTICSEARCH_PORT}/_cluster/health"
+expect_disconnected "Elasticsearch is disconnected" \
+  "http://127.0.0.1:${ELASTICSEARCH_PORT}/_cluster/health"
 compose start elasticsearch
 wait_until "Elasticsearch recovery" \
   curl -fsS "http://127.0.0.1:${ELASTICSEARCH_PORT}/_cluster/health"
 
 compose stop minio
-expect_failure "MinIO is disconnected" \
-  curl -fsS "http://127.0.0.1:${MINIO_PORT}/minio/health/ready"
+expect_disconnected "MinIO is disconnected" \
+  "http://127.0.0.1:${MINIO_PORT}/minio/health/ready"
 compose start minio
 wait_until "MinIO recovery" \
   curl -fsS "http://127.0.0.1:${MINIO_PORT}/minio/health/ready"

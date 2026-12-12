@@ -165,3 +165,35 @@ rozectl ai generate assistant --out services/support --update
 Use `--force` only when intentionally replacing the complete `src/ai`
 scaffold. The operation is transactional: validation, manifest editing, and
 formatting happen in a staging copy before the project is replaced.
+
+## MCP tool endpoint
+
+Enable the `roze-ai` feature `mcp` and mount a `ToolRegistry` on the Roze router.
+The endpoint uses MCP Streamable HTTP. The Roze authorization context applies
+to both tool discovery and invocation.
+
+```rust
+let router = roze_ai::mcp::mount(
+    router,
+    "/mcp",
+    "support-tools",
+    tools,
+    roze_ai::mcp::McpHttpConfig::default(),
+);
+```
+
+Apply your service's normal authentication middleware to the mounted route.
+The default transport accepts loopback hostnames. Set `allowed_hosts` to the
+deployment's hostnames and set `allowed_origins` for browser clients.
+
+MCP clients using the 2024-11-05 SSE transport can connect through a separate GET
+and POST pair. Mount both routes behind the same authentication middleware.
+The `endpoint` event supplies the session-specific message URL. Every POST uses
+its own request context for tool permissions and must match the SSE session identity.
+
+```rust
+let router = roze_ai::mcp::mount_legacy_sse(
+    router, "/sse", "/messages", "support-tools", tools,
+    roze_ai::mcp::McpHttpConfig::default(),
+);
+```

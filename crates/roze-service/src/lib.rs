@@ -556,6 +556,7 @@ impl ServiceGroup {
         if !errors.is_empty() {
             self.lifecycle.mark(LifecyclePhase::Failed);
             self.service_shutdown.trigger();
+            stop_services(&self.services, self.config.shutdown_timeout, &mut errors).await;
             wait_for_tasks(
                 &mut tasks,
                 self.services.len(),
@@ -919,6 +920,62 @@ mod tests {
             .expect("shutdown should be clean");
         assert!(stopped.load(Ordering::SeqCst));
         assert_eq!(handle.phase(), LifecyclePhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn service_group_runs_stop_hooks_after_readiness_failure_or_timeout() {
+        struct StartingService {
+            timeout: bool,
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl RuntimeService for StartingService {
+            fn name(&self) -> &str {
+                "startup"
+            }
+
+            fn start(&self, shutdown: ShutdownListener) -> ServiceFuture<'_> {
+                Box::pin(async move {
+                    shutdown.wait().await;
+                    Ok(())
+                })
+            }
+
+            fn ready(&self) -> ServiceFuture<'_> {
+                if self.timeout {
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(async { anyhow::bail!("dependency unavailable") })
+            }
+
+            fn stop(&self) -> ServiceFuture<'_> {
+                Box::pin(async {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        for (timeout, reason) in [(false, "dependency unavailable"), (true, "timed out")] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut group = ServiceGroup::with_config(ServiceGroupConfig {
+                startup_timeout: Duration::from_millis(25),
+                ..ServiceGroupConfig::default()
+            });
+            let handle = group.handle();
+            group.add(StartingService {
+                timeout,
+                stopped: Arc::clone(&stopped),
+            });
+
+            let error = group
+                .start_with_shutdown(std::future::pending())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert!(stopped.load(Ordering::SeqCst));
+            assert_eq!(handle.phase(), LifecyclePhase::Failed);
+        }
     }
 
     #[tokio::test]

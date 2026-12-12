@@ -266,6 +266,7 @@ impl Message {
 #[derive(Debug)]
 struct DeliveryState {
     state: AtomicU8,
+    settlement: tokio::sync::Mutex<()>,
 }
 
 const DELIVERY_PENDING: u8 = 0;
@@ -276,6 +277,7 @@ impl DeliveryState {
     fn new() -> Self {
         Self {
             state: AtomicU8::new(DELIVERY_PENDING),
+            settlement: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -306,51 +308,42 @@ impl Delivery {
     }
 
     pub async fn ack(&self) -> anyhow::Result<()> {
-        let transitioned = self
-            .state
-            .state
-            .compare_exchange(
-                DELIVERY_PENDING,
-                DELIVERY_ACKED,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok();
-        tracing::debug!(
-            protocol = "stream",
-            topic = %self.message.topic,
-            message_id = %self.message.debug_id(),
-            attempt = self.message.attempt,
-            decision = if transitioned { "ack" } else { "ack_ignored_already_settled" },
-            "stream delivery settlement decided"
-        );
-        if transitioned {
-            (self.ack_fn)().await?;
-        }
-        Ok(())
+        self.settle(
+            DELIVERY_ACKED,
+            &self.ack_fn,
+            ("ack", "ack_ignored_already_settled"),
+        )
+        .await
     }
 
     pub async fn nack(&self) -> anyhow::Result<()> {
-        let transitioned = self
-            .state
-            .state
-            .compare_exchange(
-                DELIVERY_PENDING,
-                DELIVERY_NACKED,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok();
+        self.settle(
+            DELIVERY_NACKED,
+            &self.nack_fn,
+            ("nack", "nack_ignored_already_settled"),
+        )
+        .await
+    }
+
+    async fn settle(
+        &self,
+        state: u8,
+        action: &DeliveryAction,
+        decisions: (&str, &str),
+    ) -> anyhow::Result<()> {
+        let _settlement = self.state.settlement.lock().await;
+        let pending = self.state.state.load(Ordering::SeqCst) == DELIVERY_PENDING;
         tracing::debug!(
             protocol = "stream",
             topic = %self.message.topic,
             message_id = %self.message.debug_id(),
             attempt = self.message.attempt,
-            decision = if transitioned { "nack" } else { "nack_ignored_already_settled" },
+            decision = if pending { decisions.0 } else { decisions.1 },
             "stream delivery settlement decided"
         );
-        if transitioned {
-            (self.nack_fn)().await?;
+        if pending {
+            action().await?;
+            self.state.state.store(state, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -1149,6 +1142,32 @@ mod tests {
         assert_eq!(stats.acked, 1);
         assert_eq!(stats.nacked, 0);
         assert_eq!(stats.dead_lettered, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_settlement_can_be_retried_on_a_delivery_clone() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let delivery = Delivery::from_handlers(
+            Message::new("orders", serde_json::json!({})),
+            {
+                let calls = calls.clone();
+                move || {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        anyhow::ensure!(attempt > 0, "settlement unavailable");
+                        Ok(())
+                    }
+                }
+            },
+            || async { anyhow::bail!("unexpected nack") },
+        );
+
+        assert!(delivery.ack().await.is_err());
+        assert!(!delivery.is_acked());
+        delivery.clone().ack().await.expect("retry ack");
+        assert!(delivery.is_acked());
+        delivery.nack().await.expect("ignore settled delivery");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -143,7 +143,7 @@ unknown mirror services fail config validation.
   - 未设置 `retry_backoff_ms` 时继承 `governance.routes.<path>.retry.backoff_ms` 或 `governance.retry.backoff_ms`；
   - 每次尝试独立应用 `timeout_ms`，全部尝试失败后才触发 breaker failure 记录。
 - 自动透传请求头、body 与 query-string，保留 `x-request-id`、`x-trace-id`（若未提供则自动补齐）。
-- 默认请求体上限：2MB（可配置 `request_body_limit_bytes`）。
+- 默认请求体上限为 2 MiB，可用 `request_body_limit_bytes` 配置。网关逐帧累计大小，达到上限后拒绝超出的数据。读取请求体也计入请求截止时间。
 
 ### HTTP、WebSocket、SSE
 
@@ -157,6 +157,50 @@ unknown mirror services fail config validation.
   - `roze_gateway_stream_connection_events_total{service,route,protocol,outcome}`：SSE/WS opened、closed、rejected 事件数。
   - `roze_gateway_stream_connections_active{service,route,protocol}`：当前活跃 SSE/WS 连接数。
   - `roze_gateway_stream_connection_duration_ms_total{service,route,protocol}`：已关闭 SSE/WS 连接累计持续时间。
+
+### HTTP JSON → gRPC
+
+给路由配置 Protobuf 描述符和完整的方法名，网关会把 JSON 请求体转换成 Protobuf，
+调用上游 RPC，再以 Protobuf JSON 返回结果。此路径经过网关的鉴权、限流、
+超时和上游实例选择。使用 `https://` 上游时可通过 service 的 `tls` 配置指定 CA
+和客户端证书。
+
+```bash
+protoc -I proto --include_imports --descriptor_set_out=orders.pb proto/orders.proto
+```
+
+```yaml
+services:
+  - name: orders
+    upstream: http://order-rpc:4000
+routes:
+  - path: /orders/get
+    service: orders
+    methods: [POST]
+    grpc:
+      descriptor_set: orders.pb
+      method: orders.v1.OrderService.Get
+```
+
+字段可来自 JSON 请求体、查询参数或路径参数。查询和路径可用点号定位嵌套字段，
+重复查询参数可映射到 Protobuf repeated 字段。单个字段只能从一个位置传入。
+服务名和方法名取自描述符，描述符路径相对于网关的工作目录。
+HTTP rewrite 和流量镜像适用于 HTTP 转发路由。
+
+客户端流式 RPC 接收一组连续的 JSON 值，可以每行发送一条。网关先在
+`request_body_limit_bytes` 范围内按消息增量转发。服务端流式响应使用
+`application/x-ndjson`，每条消息一行。双向调用使用 HTTP/2 时，客户端可在上传未结束时
+接收回复。网关监听器接受 HTTP/2 prior knowledge 明文连接和 HTTP/1.1。经过代理时，
+全双工链路需要关闭请求和响应缓冲。流复用网关连接数设置，流式响应受空闲超时约束。
+上传流只消费一次，网关重试适用于可回放的请求。响应开始后的 gRPC 错误会中止响应体。
+
+为配置了静态 `upstream` 的服务设置 `grpc_discovery_prefix`，例如 `/rpc`，
+网关会通过 gRPC Server Reflection v1 或 v1alpha 读取 `google.api.http` 注解，
+注册常用 HTTP 方法、自定义 HTTP 方法和 `additional_bindings`。路径支持单段 `*`、
+末尾多段 `**`、嵌套字段及 `:verb` 后缀，例如
+`/v1/{resource.name=projects/*/objects/**}:inspect`。单段变量解码 `%2F`，
+多段变量保留段内编码的斜杠。注解还可用 `body` 和 `response_body` 选择 HTTP 正文映射。
+显式路由优先。启动时预加载，配置热更新后首次命中反射路由时重新发现。
 
 ## 5. 熔断与限流
 

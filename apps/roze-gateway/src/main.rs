@@ -26,7 +26,9 @@ async fn main() -> anyhow::Result<()> {
         registry,
         Some(resolved_governance(&config)),
     )?;
-    if let Some(center) = center {
+    service.discover_grpc_routes().await?;
+    // The last ConfigCenter handle owns the watcher for the running server.
+    if let Some(center) = center.as_ref() {
         let reload_service = service.clone();
         center
             .add_reload_listener(move |result| {
@@ -150,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
     info!(addr = %listen, "start roze-gateway native HTTP service");
     roze_http::rest::RestServer::new(listen, service)
         .with_connect_info()
+        .with_http2()
         .serve()
         .await?;
     Ok(())

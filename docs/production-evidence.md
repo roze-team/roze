@@ -141,13 +141,12 @@ execute the 24h matrix; `workflow_dispatch` selects one area and either 24h or
 72h. `scripts/production-soak-preflight.sh` validates Linux, Rust, Node,
 Docker Compose, procfs counters, and a full Git revision before any workload
 starts. `scripts/production-soak-ci.sh` rejects shortened duration labels,
-captures raw workload logs and host samples, writes SHA-256 checksums, uploads
-the complete artifact, and creates GitHub OIDC build-provenance attestation for
-the checksum manifest. The workflow then promotes and verifies the signed
-evidence report in the same job, uploads a second complete artifact containing
-that report, and publishes the artifact summary. The attested raw artifact and
-the complete report artifact are retained together under the same workflow run.
-The workflow summary records the complete artifact ID and digest.
+captures raw workload logs and host samples, and writes SHA-256 checksums.
+The soak job uploads the raw artifact. A separate GitHub-hosted job downloads
+it, verifies the checksums, and attests the manifest with fresh job credentials.
+This lets 24h and 72h runs finish before attestation. The short job also
+promotes and verifies the report, then publishes a complete artifact and its
+ID and digest. Both artifacts are retained under the same workflow run.
 Host samples include CPU ticks, available memory, task count, established TCP
 connections, and allocated file handles. Terminal metadata records
 aggregate CPU busy basis points, memory growth, and resource maxima.
@@ -161,9 +160,10 @@ so client disconnect handling is exercised; set it to `0` for graceful broker
 stop/start testing.
 Config Center uses the same policy with `ROZE_CONFIG_HARD_FAULT` and retains
 workload logs when `ROZE_CONFIG_SOAK_DEBUG_DIR` is set.
-Generated-system runs can set `ROZE_REFERENCE_COMPOSE_PROJECT` and
-`ROZE_REFERENCE_COMPOSE_FILE` so repeated integration iterations clean up only
-their own Compose stack.
+Generated-system runs use their own Compose project by default and discard its
+test volumes after each integration iteration. Set `ROZE_REFERENCE_COMPOSE_FILE`
+to choose the Compose file. When supplying `ROZE_REFERENCE_COMPOSE_PROJECT`,
+the runner preserves its volumes unless `ROZE_REFERENCE_REMOVE_VOLUMES=1`.
 No dispatch or shortened smoke is itself passing evidence; the job must finish
 the required elapsed duration and satisfy this document's criteria.
 
@@ -250,13 +250,16 @@ Candidate mode succeeds when every S5 area is either `long-run pending` or has
 a report accepted by `production-evidence-gate.sh`; it emits
 `api_stable_long_run_pending` while any area is pending. This makes an API
 release auditable without silently turning missing 24h/72h evidence into a
-pass. A strict publication audit must add `--require-long-run`, which fails
-until all five areas (Gateway, MQ, Config Center, Lifecycle, and generated
-services) are marked `long-run verified` and have promoted reports.
+pass. The release tag workflow passes `--require-long-run` and uses GitHub CLI
+to find passing soak runs for the candidate SHA in the same repository. It
+downloads artifacts for all five areas, verifies their checksum manifests
+against the production soak workflow's GitHub attestations, and checks the
+elapsed duration and measurements again. The strict audit requires the
+authenticated artifacts for the exact release commit. Historical reports in
+`docs/evidence` continue to document the maturity matrix.
 
 The JSON output records the full Git revision, audit mode, per-area state, and
 counts. It is an S6 artifact and must be retained with the release-gate and
-supply-chain results; changing a maturity label without the corresponding
-promoted report causes the audit to fail. Any `long-run verified` report must
-also carry the exact audited release revision; a report from an older commit
-cannot be reused to close a new S6 candidate.
+supply-chain results. A maturity label of `long-run verified` requires an
+archived report in candidate mode. For a strict local audit, authenticate
+`gh` and pass `--github-repo <owner/repo>`.

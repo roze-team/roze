@@ -64,6 +64,10 @@ jobs:
   release-gate:
     name: release stability gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -104,6 +108,12 @@ jobs:
       - name: Release gate
         run: bash scripts/release-gate.sh
 
+      - name: Require strict S6 evidence for release tags
+        if: success() && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/production-release-audit.sh --require-long-run --json-out target/production-release-audit.json
+
       - name: Archive S6 production release audit
         if: success()
         uses: actions/upload-artifact@v4
@@ -114,10 +124,6 @@ jobs:
             target/roze-dtm-compatibility-report.json
           if-no-files-found: error
           retention-days: 90
-
-      - name: Require strict S6 evidence for release tags
-        if: success() && startsWith(github.ref, 'refs/tags/v')
-        run: bash scripts/production-release-audit.sh --require-long-run
 
   reference-systems:
     name: production reference systems

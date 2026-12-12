@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
@@ -12,8 +12,8 @@ pub struct RedisClient {
 
 #[derive(Clone)]
 enum RedisBackend {
-    Standalone(redis::Client),
-    Cluster(redis::cluster::ClusterClient),
+    Standalone(Arc<redis::Client>),
+    Cluster(Arc<redis::cluster::ClusterClient>),
 }
 
 impl std::fmt::Debug for RedisClient {
@@ -75,7 +75,7 @@ pub struct RedisNamespace {
 impl RedisClient {
     pub fn open(url: impl AsRef<str>) -> anyhow::Result<Self> {
         Ok(Self {
-            backend: RedisBackend::Standalone(redis::Client::open(url.as_ref())?),
+            backend: RedisBackend::Standalone(Arc::new(redis::Client::open(url.as_ref())?)),
         })
     }
 
@@ -91,7 +91,7 @@ impl RedisClient {
             "Redis Cluster requires at least one initial node"
         );
         Ok(Self {
-            backend: RedisBackend::Cluster(redis::cluster::ClusterClient::new(nodes)?),
+            backend: RedisBackend::Cluster(Arc::new(redis::cluster::ClusterClient::new(nodes)?)),
         })
     }
 

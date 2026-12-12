@@ -47,6 +47,7 @@ members = [
     "crates/roze-kafka",
     "crates/roze-gateway",
     "crates/roze-nats",
+    "crates/roze-rabbitmq",
     "crates/roze-eventbus",
     "crates/roze-job",
     "crates/roze-jwt",

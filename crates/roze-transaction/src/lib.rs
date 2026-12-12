@@ -245,6 +245,37 @@ pub trait OutboxStore: std::fmt::Debug + Send + Sync + 'static {
         error: &str,
         next_attempt_millis: Option<u64>,
     ) -> Result<()>;
+
+    /// Settles a claim only if the store still holds the claim's lease.
+    ///
+    /// Durable implementations should override this method and compare the
+    /// lease in the same operation that updates the message.
+    async fn settle_claim(
+        &self,
+        claim: &OutboxMessage,
+        outcome: OutboxSettlement<'_>,
+    ) -> Result<bool> {
+        match outcome {
+            OutboxSettlement::Published => self.mark_published(&claim.id).await?,
+            OutboxSettlement::Failed {
+                error,
+                next_attempt_millis,
+            } => {
+                self.mark_failed(&claim.id, error, next_attempt_millis)
+                    .await?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum OutboxSettlement<'a> {
+    Published,
+    Failed {
+        error: &'a str,
+        next_attempt_millis: Option<u64>,
+    },
 }
 
 #[async_trait]
@@ -278,12 +309,14 @@ impl OutboxStore for InMemoryOutbox {
     }
 
     async fn enqueue(&self, message: OutboxMessage) -> Result<bool> {
-        let inserted = self
-            .messages
-            .lock()
-            .expect("outbox lock poisoned")
-            .insert(message.id.clone(), message)
-            .is_none();
+        let mut messages = self.messages.lock().expect("outbox lock poisoned");
+        let inserted = match messages.entry(message.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(message);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(_) => false,
+        };
         if inserted {
             self.notifier.notify_one();
         }
@@ -305,6 +338,10 @@ impl OutboxStore for InMemoryOutbox {
         limit: usize,
         lease_until_millis: u64,
     ) -> Result<Vec<OutboxMessage>> {
+        anyhow::ensure!(
+            lease_until_millis > now_millis,
+            "outbox lease must end after claim time"
+        );
         let mut messages = self.messages.lock().expect("outbox lock poisoned");
         let mut claimed = Vec::new();
         for message in messages.values_mut() {
@@ -359,6 +396,31 @@ impl OutboxStore for InMemoryOutbox {
             message.mark_failed(error, next_attempt_millis);
         }
         Ok(())
+    }
+
+    async fn settle_claim(
+        &self,
+        claim: &OutboxMessage,
+        outcome: OutboxSettlement<'_>,
+    ) -> Result<bool> {
+        let mut messages = self.messages.lock().expect("outbox lock poisoned");
+        let Some(message) = messages.get_mut(&claim.id).filter(|message| {
+            message.status == OutboxStatus::Publishing
+                && claim.lease_until_millis.is_some()
+                && message.lease_until_millis == claim.lease_until_millis
+        }) else {
+            return Ok(false);
+        };
+        match outcome {
+            OutboxSettlement::Published => message.mark_published(),
+            OutboxSettlement::Failed {
+                error,
+                next_attempt_millis,
+            } => {
+                message.mark_failed(error, next_attempt_millis);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -415,22 +477,34 @@ where
     P: roze_mq::Publisher + ?Sized,
 {
     let mut report = OutboxRelayReport::default();
-    let lease_until = now_millis.saturating_add(config.lease_millis);
+    let lease_until = now_millis.saturating_add(config.lease_millis.max(1));
     for message in outbox
         .claim_pending(now_millis, config.limit, lease_until)
         .await?
     {
         match publisher.publish(message.to_mq_message()).await {
             Ok(()) => {
-                outbox.mark_published(&message.id).await?;
-                report.published += 1;
+                if outbox
+                    .settle_claim(&message, OutboxSettlement::Published)
+                    .await?
+                {
+                    report.published += 1;
+                }
             }
             Err(error) => {
                 let next_attempt = next_attempt_millis(now_millis, message.attempts, config);
-                outbox
-                    .mark_failed(&message.id, &error.to_string(), Some(next_attempt))
-                    .await?;
-                report.failed += 1;
+                if outbox
+                    .settle_claim(
+                        &message,
+                        OutboxSettlement::Failed {
+                            error: &error.to_string(),
+                            next_attempt_millis: Some(next_attempt),
+                        },
+                    )
+                    .await?
+                {
+                    report.failed += 1;
+                }
             }
         }
     }
@@ -943,6 +1017,24 @@ mod tests {
         assert!(concurrent.is_empty());
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].lease_until_millis, Some(300));
+    }
+
+    #[tokio::test]
+    async fn outbox_rejects_settlement_after_the_claim_is_replaced() {
+        let store = InMemoryOutbox::new();
+        let message = OutboxMessage::new("event", "orders", "order-1", serde_json::json!({}));
+        assert!(store.enqueue(message.clone()).await.unwrap());
+        let first = store.claim_pending(1, 1, 2).await.unwrap().pop().unwrap();
+        assert!(!store.enqueue(message).await.unwrap());
+        let second = store.claim_pending(2, 1, 3).await.unwrap().pop().unwrap();
+        assert!(!store
+            .settle_claim(&first, OutboxSettlement::Published)
+            .await
+            .unwrap());
+        assert!(store
+            .settle_claim(&second, OutboxSettlement::Published)
+            .await
+            .unwrap());
     }
 
     #[test]

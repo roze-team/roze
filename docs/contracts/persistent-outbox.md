@@ -17,6 +17,15 @@ It provides:
 - PostgreSQL and MySQL migrations;
 - bounded `roze_outbox_events_total{driver,outcome}` metrics.
 
+When an event reaches the configured attempt limit, the relay stops claiming
+it. A dead-letter replay resets the attempts and makes the event eligible for
+publishing again.
+
+The built-in relay settles a message against the lease it received on claim.
+A worker whose claim was replaced cannot update the current delivery status.
+Custom durable stores should implement `OutboxStore::settle_claim` with an
+atomic lease comparison.
+
 Generated service configuration:
 
 ```yaml
@@ -57,4 +66,5 @@ Ignored real-database tests use `ROZE_TEST_POSTGRES_URL` and
 `ROZE_TEST_MYSQL_URL`. They verify concurrent claim exclusion, lease recovery,
 retry scheduling, persistence across store reconstruction, transactional
 enqueue through SeaORM and Toasty (including Toasty rollback), and that a
-failed consumer transaction does not mark an event published.
+failed consumer transaction does not mark an event published. The reference
+systems gate runs both drivers and covers terminal failure and explicit replay.
