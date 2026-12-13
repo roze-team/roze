@@ -2881,10 +2881,12 @@ fn default_websocket_root_store() -> rustls::RootCertStore {
 fn websocket_tls_builder(
     roots: rustls::RootCertStore,
 ) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("Ring supports Rustls safe protocol versions")
-        .with_root_certificates(roots)
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("AWS-LC supports Rustls safe protocol versions")
+    .with_root_certificates(roots)
 }
 
 fn build_websocket_tls_config() -> Arc<rustls::ClientConfig> {
@@ -4825,12 +4827,12 @@ mod tests {
         client_roots.add(ca.der().clone()).expect("client CA root");
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(client_roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .expect("client certificate verifier");
         let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("server protocol versions")

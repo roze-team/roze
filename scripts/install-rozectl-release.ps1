@@ -52,7 +52,22 @@ try {
     $target = Join-Path $bin 'rozectl.exe'
     if (Test-Path -LiteralPath $target -PathType Leaf) {
         $backup = Join-Path $bin ('.rozectl-previous-' + [guid]::NewGuid().ToString('N') + '.exe')
-        [IO.File]::Replace($staged, $target, $backup)
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                [IO.File]::Replace($staged, $target, $backup)
+                break
+            } catch {
+                # A recently scanned executable can briefly have an open non-shareable handle.
+                $cause = $_.Exception.InnerException
+                if ($cause -isnot [IO.IOException] -or ($cause.HResult -band 0xffff) -notin @(32, 33)) {
+                    throw
+                }
+                if ($attempt -eq 10) {
+                    throw "Could not replace $target because it is in use. Close any running rozectl processes and retry."
+                }
+                Start-Sleep -Milliseconds 300
+            }
+        }
         Write-Output "Previous executable saved at $backup"
     } else {
         [IO.File]::Move($staged, $target)

@@ -56,12 +56,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+
       - name: Audit RustSec advisories
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+
+          with open("audit.toml", "rb") as config:
+              ignores = tomllib.load(config)["advisories"]["ignore"]
+          command = ["cargo", "audit"]
+          for advisory in ignores:
+              command.extend(["--ignore", advisory])
+          subprocess.run(command, check=True)
+          PY
 
       - name: Check dependency licenses and sources
+        if: ${{ !cancelled() }}
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses sources
