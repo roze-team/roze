@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added SHA-256-verified Linux and Windows x86-64 `rozectl` installers that
+  preserve the previous executable on upgrade. GitHub Release publishing
+  requires a verified tag, a passing release gate, and native install checks.
+- Updated dependencies flagged by RustSec and made the audit's exit status
+  block publication. The source check requires the existing `roze-ent` Git
+  dependency to stay pinned by revision.
 - Added an adaptive persistent-outbox relay loop with in-process enqueue
   notifications, bounded one-to-five-second idle backoff, and immediate backlog
   draining; SQL and in-memory stores expose the same wakeup contract.

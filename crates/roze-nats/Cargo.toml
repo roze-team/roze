@@ -15,7 +15,6 @@ async-nats = { version = "0.53.0", default-features = false, features = [
     "service",
     "ring",
     "jetstream",
-    "nkeys",
     "crypto",
     "object-store",
     "kv",
