@@ -33,6 +33,7 @@ Recommended for production adoption:
 - Read [Production Evidence](production-evidence.md) before making long-run or
   battle-tested runtime claims.
 - Read [Upgrade Guide](upgrade.md) before regenerating existing projects.
+- Use the [release installers](usage/README.md#install-rozectl) for binary installs and CLI upgrades.
 
 ## Versioning
 
@@ -83,18 +84,31 @@ Before publishing externally:
    categories, and keywords where appropriate.
 3. Publish dependency crates before dependent crates.
 4. Publish `rozectl` only after generated REST/RPC project smoke tests pass.
-5. Create a signed Git tag for the same version.
-6. Create a GitHub Release from `CHANGELOG.md` plus upgrade notes.
-7. Verify install paths:
+5. Follow the GitHub Release procedure below for the same version.
+6. Verify published Cargo install paths:
    - `cargo install rozectl --version <version>`
-   - `cargo install --git https://github.com/roze-team/roze.git --tag v<version> rozectl`
+   - `cargo install --locked --git https://github.com/roze-team/roze.git --tag v<version> rozectl`
 
-Recommended tag command:
+### GitHub Release
+
+1. Use a fixed candidate commit. Run `production-soak` for all five areas
+   using a 24h or 72h duration on the `roze-production` runners.
+2. Check that `rozectl` passed for that commit and uploaded both binaries.
+3. Run `release-gate` with `require_long_run` enabled for the same commit.
+   Once it passes, sign that exact commit and push the tag.
 
 ```bash
-git tag -s v1.0.0 -m "Roze v1.0.0"
+git tag -s v1.0.0 <candidate-commit> -m "Roze v1.0.0"
+git verify-tag v1.0.0
 git push origin v1.0.0
 ```
+
+The tag run repeats the strict gate, checks the tag signature on GitHub, and
+retrieves the binaries built from that exact commit. Native Linux and Windows
+jobs verify a fresh install and replacement of an existing executable. The
+workflow then publishes the GitHub Release and downloads its assets to check
+the published SHA-256 values. The assets include `rozectl-linux-x86_64.tar.gz`,
+`rozectl-windows-x86_64.zip`, `SHA256SUMS`, and both installers.
 
 Unsigned tags are acceptable only for local/internal dry runs and must not be
 documented as production release tags.

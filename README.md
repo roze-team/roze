@@ -180,9 +180,10 @@ logic.
 
 ## Install rozectl
 
-Roze 1.0 supports signed-tag Git installation and local checkout installation.
-The crates.io publication state is tracked separately in the
-[release policy](docs/release.md).
+Use the [installation and upgrade guide](docs/usage/README.md#install-rozectl)
+for the Linux and Windows x86-64 packages on [GitHub Releases](https://github.com/roze-team/roze/releases).
+The release installers verify SHA-256, preserve the previous executable on
+upgrade, and run without Rust or Cargo.
 
 Clone the repository and run the source installer on Linux.
 
@@ -192,11 +193,8 @@ cd roze
 bash scripts/install-rozectl.sh
 ```
 
-The installer keeps build files outside `/tmp` and bypasses compiler wrappers for
-this build. Set `ROZECTL_BUILD_DIR` to a volume with sufficient quota. Linux and
-Windows x86-64 binaries are available from [rozectl workflow runs](https://github.com/roze-team/roze/actions/workflows/rozectl.yml).
-See the [installation guide](docs/usage/README.md#install-rozectl) for upgrade
-and binary installation commands.
+The source installer keeps build files outside `/tmp` and bypasses compiler
+wrappers for this build. Set `ROZECTL_BUILD_DIR` to a volume with sufficient quota.
 
 Use Cargo from an existing checkout on other platforms.
 

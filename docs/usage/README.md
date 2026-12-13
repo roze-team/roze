@@ -58,22 +58,40 @@ services.
 
 `rozectl` is the Roze code generator. It is a Rust binary in `apps/rozectl`.
 
-### Windows x86-64
+### Install or upgrade from a GitHub Release
 
-For a prebuilt CLI, download the `rozectl-windows-x86_64-<commit>` ZIP from the
-[rozectl workflow run](https://github.com/roze-team/roze/actions/workflows/rozectl.yml)
-for your commit. Save it as `rozectl-windows-x86_64.zip` and extract it into your
-Cargo bin directory.
+Choose a published tag from [GitHub Releases](https://github.com/roze-team/roze/releases).
+The following commands use `v1.0.0` once that release is available.
+They verify the downloaded archive against `SHA256SUMS`, check the installed
+version, and print the path to the previous executable when upgrading.
+Set `ROZECTL_INSTALL_DIR` to the existing executable's directory for a custom install.
+To roll back, restore the saved executable under its original name.
+
+On Windows x86-64, the installer uses the Cargo bin directory by default and
+also works on systems without Rust or Cargo.
 
 ```powershell
-$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-$bin = Join-Path $cargoHome 'bin'
-Expand-Archive -LiteralPath '.\rozectl-windows-x86_64.zip' -DestinationPath $bin -Force
-& (Join-Path $bin 'rozectl.exe') --version
+$tag = 'v1.0.0'
+Invoke-WebRequest -Uri "https://github.com/roze-team/roze/releases/download/$tag/install-rozectl-release.ps1" -OutFile .\install-rozectl-release.ps1
+Unblock-File -LiteralPath .\install-rozectl-release.ps1
+.\install-rozectl-release.ps1 -Tag $tag
 ```
 
+On Linux x86-64, the installer uses `~/.local/bin` by default. If the active
+`rozectl` is already in Cargo's bin directory, it upgrades that installation.
+
+```bash
+tag=v1.0.0
+curl -fsSLO "https://github.com/roze-team/roze/releases/download/$tag/install-rozectl-release.sh"
+bash install-rozectl-release.sh "$tag"
+```
+
+Make sure the installation directory printed by the installer is on `PATH`.
+
+### Build from source
+
 For a source install with rustup, select the repository toolchain explicitly
-and reuse a persistent build directory.
+and reuse a persistent build directory on Windows.
 
 ```powershell
 $buildDir = Join-Path $env:LOCALAPPDATA 'rozectl\cargo-target'
@@ -81,8 +99,6 @@ $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
 $env:CARGO_BUILD_BUILD_DIR = $buildDir
 cargo +1.98.0 install --git https://github.com/roze-team/roze.git --locked --target-dir $buildDir --force rozectl
 ```
-
-### Linux x86-64
 
 Clone the repository and run the source installer on Linux.
 
@@ -102,17 +118,9 @@ ROZECTL_BUILD_DIR=/path/to/build-volume/rozectl \
   bash scripts/install-rozectl.sh --force
 ```
 
-To install without compiling on Linux x86-64, open a successful
-[rozectl workflow run](https://github.com/roze-team/roze/actions/workflows/rozectl.yml)
-for your commit and download its `rozectl-linux-x86_64-<commit>` artifact. Extract the
-artifact ZIP first, then install the binary from the tarball.
-
-```bash
-tar -xzf rozectl-linux-x86_64.tar.gz
-install -Dm755 rozectl "$HOME/.local/bin/rozectl"
-export PATH="$HOME/.local/bin:$PATH"
-rozectl --version
-```
+For development builds, use the Linux and Windows binaries from the
+[rozectl CI run](https://github.com/roze-team/roze/actions/workflows/rozectl.yml)
+matching your commit.
 
 Use Cargo from an existing checkout on other platforms.
 
@@ -145,7 +153,7 @@ on `PATH`:
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-Rust and Cargo are required. Install them with rustup if needed:
+Source installation requires Rust and Cargo. Install them with rustup if needed.
 
 ```bash
 curl https://sh.rustup.rs -sSf | sh

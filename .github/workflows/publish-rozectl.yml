@@ -1,0 +1,122 @@
+name: Publish rozectl
+
+on:
+  workflow_call:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify the signed tag and collect successful build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$GITHUB_REF_TYPE" == tag && "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          revision="$(git rev-parse HEAD)"
+          object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq 'select(.object.type == "tag") | .object.sha')"
+          test -n "$object"
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" | jq -e --arg tag "$tag" --arg revision "$revision" \
+            '.tag == $tag and .object.type == "commit" and .object.sha == $revision and .verification.verified'
+          run="$(gh run list --workflow rozectl.yml --commit "$revision" --status success --json databaseId,event \
+            --jq 'map(select(.event == "push" or .event == "workflow_dispatch")) | .[0].databaseId // empty')"
+          if [[ -z "$run" ]]; then
+            echo "Run the rozectl workflow on the release commit before publishing." >&2
+            exit 1
+          fi
+          mkdir -p dist windows
+          gh run download "$run" --name "rozectl-linux-x86_64-$revision" --dir dist
+          gh run download "$run" --name "rozectl-windows-x86_64-$revision" --dir windows
+          touch -t 198001020000 windows/rozectl.exe
+          zip -X -j dist/rozectl-windows-x86_64.zip windows/rozectl.exe
+          cp scripts/install-rozectl-release.{sh,ps1} dist/
+          (cd dist; sha256sum rozectl-linux-x86_64.tar.gz rozectl-windows-x86_64.zip \
+            install-rozectl-release.sh install-rozectl-release.ps1 > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rozectl-release-assets
+          path: dist/
+          if-no-files-found: error
+
+  verify-install:
+    needs: package
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rozectl-release-assets
+          path: dist
+
+      - name: Install and upgrade on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export ROZECTL_INSTALL_DIR="$RUNNER_TEMP/rozectl/bin"
+          bash dist/install-rozectl-release.sh "$GITHUB_REF_NAME" dist
+          bash dist/install-rozectl-release.sh "$GITHUB_REF_NAME" dist
+          cmp "$ROZECTL_INSTALL_DIR"/.rozectl-previous.* "$ROZECTL_INSTALL_DIR/rozectl"
+          "$ROZECTL_INSTALL_DIR/rozectl" api client mobile --help | grep -w swift
+
+      - name: Install and upgrade on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP rozectl
+          $installer = '.\dist\install-rozectl-release.ps1'
+          & $installer -Tag $env:GITHUB_REF_NAME -AssetsDirectory dist -InstallDirectory $bin
+          & $installer -Tag $env:GITHUB_REF_NAME -AssetsDirectory dist -InstallDirectory $bin
+          $exe = Join-Path $bin rozectl.exe
+          $backup = @(Get-ChildItem -LiteralPath $bin -Filter '.rozectl-previous-*.exe' -Force)
+          if ($backup.Count -ne 1 -or (Get-FileHash $backup[0].FullName).Hash -ne (Get-FileHash $exe).Hash) {
+            throw 'The upgrade did not preserve the previous executable.'
+          }
+          $helpText = & $exe api client mobile --help
+          if ($LASTEXITCODE -ne 0 -or -not ($helpText -match '\bswift\b')) { throw 'CLI smoke test failed.' }
+
+  publish:
+    needs: verify-install
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: rozectl-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rozectl-release-assets
+          path: dist
+
+      - name: Publish the verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! draft="$(gh release view "$tag" --json isDraft --jq .isDraft)"; then
+            printf 'Install or upgrade the Linux and Windows x86-64 CLI using the release installers. See the [installation guide](https://github.com/%s/blob/%s/docs/usage/README.md#install-rozectl) and [changelog](https://github.com/%s/blob/%s/CHANGELOG.md).\n' \
+              "$GITHUB_REPOSITORY" "$tag" "$GITHUB_REPOSITORY" "$tag" > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$tag" --verify-tag --draft --title "Roze $tag" --generate-notes \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            draft=true
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --draft=false
+          fi
+          gh release download "$tag" --pattern SHA256SUMS --pattern 'rozectl-*' \
+            --pattern 'install-rozectl-release.*' --dir downloaded
+          cmp dist/SHA256SUMS downloaded/SHA256SUMS
+          (cd downloaded; sha256sum --check --strict SHA256SUMS)

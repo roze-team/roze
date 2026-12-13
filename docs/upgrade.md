@@ -5,6 +5,13 @@ contracts, configuration schemas, and generator-owned layouts. Review this
 guide and run `rozectl gate check` before every regeneration or framework
 upgrade.
 
+## Upgrade the CLI
+
+Use the installer for your target release and platform from the
+[installation guide](usage/README.md#install-rozectl). It validates the
+archive and saves the previous executable before replacing it. For a custom
+installation, set `ROZECTL_INSTALL_DIR` to the existing executable's directory.
+
 ## Before Upgrading
 
 - Pin the current Roze Git revision in the application repository.

@@ -12,7 +12,7 @@ on:
         description: Runtime boundary
         required: true
         type: choice
-        options: [gateway, mq, config-center, lifecycle, generated-systems]
+        options: [all, gateway, mq, config-center, lifecycle, generated-systems]
   schedule:
     - cron: "0 0 * * 0"
 
@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        area: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.area)) || fromJSON('["gateway","mq","config-center","lifecycle","generated-systems"]') }}
+        area: ${{ github.event_name == 'workflow_dispatch' && inputs.area != 'all' && fromJSON(format('["{0}"]', inputs.area)) || fromJSON('["gateway","mq","config-center","lifecycle","generated-systems"]') }}
     env:
       DURATION: ${{ github.event.inputs.duration || '24h' }}
       EVIDENCE_DIR: target/production-evidence/${{ matrix.area }}-${{ github.event.inputs.duration || '24h' }}
@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        area: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.area)) || fromJSON('["gateway","mq","config-center","lifecycle","generated-systems"]') }}
+        area: ${{ github.event_name == 'workflow_dispatch' && inputs.area != 'all' && fromJSON(format('["{0}"]', inputs.area)) || fromJSON('["gateway","mq","config-center","lifecycle","generated-systems"]') }}
     env:
       DURATION: ${{ github.event.inputs.duration || '24h' }}
       EVIDENCE_DIR: target/production-evidence/${{ matrix.area }}-${{ github.event.inputs.duration || '24h' }}

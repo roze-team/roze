@@ -2,6 +2,11 @@ name: release-gate
 
 on:
   workflow_dispatch:
+    inputs:
+      require_long_run:
+        description: Require signed soak evidence for the candidate commit
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -97,6 +102,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install librdkafka build dependency
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
       - name: Install Node
         uses: actions/setup-node@v4
         with:
@@ -108,8 +116,8 @@ jobs:
       - name: Release gate
         run: bash scripts/release-gate.sh
 
-      - name: Require strict S6 evidence for release tags
-        if: success() && startsWith(github.ref, 'refs/tags/v')
+      - name: Require strict S6 evidence
+        if: success() && (startsWith(github.ref, 'refs/tags/v') || inputs.require_long_run)
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/production-release-audit.sh --require-long-run --json-out target/production-release-audit.json
@@ -167,3 +175,11 @@ jobs:
           path: target/reference-systems-integration
           if-no-files-found: warn
           retention-days: 30
+
+  publish-rozectl:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [supply-chain, release-gate, reference-systems]
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/publish-rozectl.yml

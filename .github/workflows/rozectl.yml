@@ -13,7 +13,7 @@ on:
       - "docs/contracts/model-*.md"
       - "docs/contracts/generator-extensions.md"
       - "scripts/model-parity-gate.sh"
-      - "scripts/install-rozectl.sh"
+      - "scripts/install-rozectl*"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -29,7 +29,7 @@ on:
       - "docs/contracts/model-*.md"
       - "docs/contracts/generator-extensions.md"
       - "scripts/model-parity-gate.sh"
-      - "scripts/install-rozectl.sh"
+      - "scripts/install-rozectl*"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -57,6 +57,16 @@ jobs:
           "$RUNNER_TEMP/rozectl-install/bin/rozectl" api client mobile --help
           tar -C "$RUNNER_TEMP/rozectl-install/bin" -czf rozectl-linux-x86_64.tar.gz rozectl
 
+      - name: Verify prebuilt installation and upgrade
+        shell: bash
+        run: |
+          version="$("$RUNNER_TEMP/rozectl-install/bin/rozectl" --version)"
+          sha256sum rozectl-linux-x86_64.tar.gz > SHA256SUMS
+          export ROZECTL_INSTALL_DIR="$RUNNER_TEMP/rozectl-prebuilt/bin"
+          bash scripts/install-rozectl-release.sh "v${version#rozectl }" .
+          bash scripts/install-rozectl-release.sh "v${version#rozectl }" .
+          cmp "$ROZECTL_INSTALL_DIR"/.rozectl-previous.* "$ROZECTL_INSTALL_DIR/rozectl"
+
       - uses: actions/upload-artifact@v4
         with:
           name: rozectl-linux-x86_64-${{ github.sha }}
@@ -83,6 +93,21 @@ jobs:
           & ./target/release/rozectl.exe --version
           $helpText = & ./target/release/rozectl.exe api client mobile --help
           if (-not ($helpText -match '\bswift\b')) { throw 'Swift SDK command is missing from the package' }
+
+      - name: Verify prebuilt installation and upgrade
+        shell: pwsh
+        run: |
+          $version = & ./target/release/rozectl.exe --version
+          $tag = $version -replace '^rozectl ', 'v'
+          $archive = 'rozectl-windows-x86_64.zip'
+          Compress-Archive -LiteralPath ./target/release/rozectl.exe -DestinationPath $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath SHA256SUMS -Encoding ascii -Value "$hash  $archive"
+          $bin = Join-Path $env:RUNNER_TEMP rozectl-prebuilt
+          ./scripts/install-rozectl-release.ps1 -Tag $tag -AssetsDirectory . -InstallDirectory $bin
+          ./scripts/install-rozectl-release.ps1 -Tag $tag -AssetsDirectory . -InstallDirectory $bin
+          $backup = @(Get-ChildItem -LiteralPath $bin -Filter '.rozectl-previous-*.exe' -Force)
+          if ($backup.Count -ne 1) { throw 'The upgrade did not preserve the previous executable.' }
 
       - uses: actions/upload-artifact@v4
         with:
