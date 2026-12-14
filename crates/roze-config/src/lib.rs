@@ -264,6 +264,13 @@ impl ServiceConfig {
             ai.validate()?;
         }
         self.logging.validate()?;
+        if let Some(signature) = self
+            .rest
+            .as_ref()
+            .and_then(|rest| rest.middlewares.signature.as_ref())
+        {
+            signature.validate()?;
+        }
         if let Some(cache) = &self.cache {
             anyhow::ensure!(
                 !cache.url.trim().is_empty() || !cache.cluster_urls.is_empty(),
@@ -608,6 +615,8 @@ pub struct HttpMiddlewaresConfig {
     pub request_body_limit_bytes: Option<usize>,
     #[serde(default = "default_http_auth_public_routes")]
     pub auth_public_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<HttpSignatureConfig>,
     #[serde(default)]
     pub trust_forwarded_identity_headers: bool,
     /// Networks allowed to supply `X-Forwarded-For`.
@@ -632,6 +641,7 @@ impl Default for HttpMiddlewaresConfig {
             gunzip: false,
             request_body_limit_bytes: None,
             auth_public_routes: default_http_auth_public_routes(),
+            signature: None,
             trust_forwarded_identity_headers: false,
             trusted_proxy_cidrs: Vec::new(),
         }
@@ -643,6 +653,66 @@ fn default_http_auth_public_routes() -> Vec<String> {
         .into_iter()
         .map(ToOwned::to_owned)
         .collect()
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSignatureConfig {
+    pub audience: String,
+    pub keys: BTreeMap<String, String>,
+    #[serde(default = "default_signature_tolerance_secs")]
+    pub tolerance_secs: u64,
+    #[serde(default)]
+    pub redis_url: Option<String>,
+}
+
+impl fmt::Debug for HttpSignatureConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpSignatureConfig")
+            .field("audience", &self.audience)
+            .field("key_count", &self.keys.len())
+            .field("tolerance_secs", &self.tolerance_secs)
+            .field("redis_configured", &self.redis_url.is_some())
+            .finish()
+    }
+}
+
+impl HttpSignatureConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.audience.is_empty()
+                && self.audience.len() <= 128
+                && self.audience.bytes().all(|byte| byte.is_ascii_graphic()),
+            "signature audience must contain 1 to 128 visible ASCII characters"
+        );
+        anyhow::ensure!(
+            !self.keys.is_empty()
+                && self.keys.iter().all(|(id, secret)| {
+                    !id.is_empty()
+                        && id.len() <= 64
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                        && secret.len() >= 32
+                }),
+            "signature requires at least one valid key ID and secrets of at least 32 bytes"
+        );
+        anyhow::ensure!(
+            (1..=3600).contains(&self.tolerance_secs),
+            "signature tolerance_secs must be between 1 and 3600"
+        );
+        anyhow::ensure!(
+            self.redis_url
+                .as_ref()
+                .is_none_or(|url| !url.trim().is_empty()),
+            "signature redis_url must not be empty"
+        );
+        Ok(())
+    }
+}
+
+fn default_signature_tolerance_secs() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -4,7 +4,7 @@ Roze HTTP middleware is split into two layers:
 
 - Service-wide middleware configured by `rest.middlewares` in `config.yaml`.
 - Route-scoped governance and custom hooks declared in `.api` with `@server`,
-  `@middleware`, or `jwt`.
+  `@middleware`, `jwt`, or `signature`.
 
 Generated REST services call
 `roze_middleware::apply_common_with_config(route::router(ctx), config)` from
@@ -35,6 +35,77 @@ creation by default, including `x-roze-subject`, `x-roze-tenant`,
 Set `trust_forwarded_identity_headers: true` only when the service cannot be
 reached directly and a trusted proxy has authenticated and replaced those
 headers.
+
+## HTTP Request Signing
+
+Enable signing on the desired `.api` route group. A nested `signature: false`
+overrides an inherited setting. Regenerate the service with `rozectl api generate --update`.
+
+```text
+@server (
+    prefix: /partner
+    signature: true
+)
+service order-api {
+    @handler createOrder
+    post /orders (CreateOrderReq) returns (OrderResp)
+}
+```
+
+Configure the verifier before starting the generated service.
+
+```yaml
+rest:
+  middlewares:
+    signature:
+      audience: order-api
+      tolerance_secs: 300
+      keys:
+        partner-v1: env://ORDER_API_SIGNING_SECRET
+      # Share one Redis database across replicas of this audience.
+      # redis_url: env://ORDER_API_SIGNATURE_REDIS_URL
+```
+
+Use a distinct audience for each service and unpredictable shared secrets of
+at least 32 bytes. Keep multiple key IDs configured while rotating clients to
+a new key. The in-memory replay store covers a single process and expires
+entries automatically. Configure Redis for replay protection across replicas.
+The verifier denies requests when replay storage is unavailable.
+
+Roze uses four headers. `X-Roze-Key-Id` selects the secret,
+`X-Roze-Timestamp` contains decimal Unix seconds, `X-Roze-Nonce` contains
+22–64 URL-safe characters without padding, and `X-Roze-Signature` contains
+the unpadded base64url HMAC-SHA256 result. Generate a fresh nonce using at
+least 16 random bytes for each attempt, including retries.
+
+Sign the UTF-8 representation of these fields in order, joined by one LF
+with no trailing LF.
+
+1. `roze-signature-v1`
+2. Configured audience
+3. Key ID
+4. Timestamp
+5. Nonce
+6. HTTP method as sent
+7. Exact path and raw query, including `?` when present
+8. `Content-Type` with surrounding whitespace removed, or an empty string
+9. SHA-256 of the body bytes, encoded as unpadded base64url
+
+Sign the bytes the service will receive after any configured gzip decoding.
+Keep query order, percent escapes, and body serialization identical when sending
+the request. Rust clients can use `roze_middleware::signature::sign_request`.
+Use TLS for transport. Routes can require both a signature and JWT.
+
+For browser applications, keep the HMAC key in the backend that calls the
+signed Roze route. Authenticate the browser with its usual session or JWT,
+then let the backend authorize the operation, serialize the outgoing request,
+and sign those exact bytes. A browser-facing route can use session or JWT
+authentication without enabling `signature`.
+
+Invalid, expired, and replayed signatures return `401`. Oversized signed bodies
+return `413`. The signed body limit defaults to 2 MiB and can be configured
+with `rest.middlewares.request_body_limit_bytes`. The generated OpenAPI
+document lists all four required headers for signed operations.
 
 ## Service-wide Middleware
 

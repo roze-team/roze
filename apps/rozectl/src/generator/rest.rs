@@ -5,12 +5,13 @@ use crate::{
     parser::{ApiSpec, Field, FieldSource, HttpMethod, RestRoute, TypeDef},
 };
 
-pub fn render_rest_main(_spec: &ApiSpec, config_owns_application_config: bool) -> String {
+pub fn render_rest_main(spec: &ApiSpec, config_owns_application_config: bool) -> String {
     let application_config_module = if config_owns_application_config {
         "pub use config::application_config;"
     } else {
         "pub mod application_config;"
     };
+    let signed_routes = spec.rest_routes.iter().any(|route| route.signature);
     r#"mod application;
 mod config;
 __ROZE_APPLICATION_CONFIG_MODULE__
@@ -34,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
         .rest
         .clone()
         .ok_or_else(|| anyhow::anyhow!("missing rest config"))?;
-    for route in route::WEBSOCKET_PUBLIC_ROUTES {
+__ROZE_SIGNATURE_INIT__    for route in route::WEBSOCKET_PUBLIC_ROUTES {
         if !rest
             .middlewares
             .auth_public_routes
@@ -104,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
     let app = route::router(ctx.clone()).layer(roze_http::middleware::AddExtensionLayer::new(
         roze_http::ws::WebSocketShutdown::new(service_shutdown),
     ));
-    tracing::info!(event = "rest.router.constructed", protocol = "rest", "REST router constructed");
+__ROZE_SIGNATURE_LAYER__    tracing::info!(event = "rest.router.constructed", protocol = "rest", "REST router constructed");
     let app = middleware::app::apply(app, ctx);
     tracing::info!(event = "rest.middleware.application_applied", protocol = "rest", "application middleware hook applied");
     let app = roze_middleware::apply_common_for_service(app, middleware_config, service_name.clone());
@@ -152,6 +153,16 @@ fn config_path() -> std::path::PathBuf {
         "__ROZE_APPLICATION_CONFIG_MODULE__",
         application_config_module,
     )
+    .replace("__ROZE_SIGNATURE_INIT__", if signed_routes {
+        r#"    let signature = roze_middleware::signature::SignatureVerifier::new(
+        rest.middlewares.signature.clone().ok_or_else(|| anyhow::anyhow!("signed routes require rest.middlewares.signature"))?,
+        rest.middlewares.request_body_limit_bytes,
+    )?;
+"#
+    } else { "" })
+    .replace("__ROZE_SIGNATURE_LAYER__", if signed_routes {
+        "    let app = app.layer(roze_http::middleware::AddExtensionLayer::new(signature));\n"
+    } else { "" })
 }
 
 #[cfg(test)]
@@ -935,8 +946,13 @@ pub fn render_route_group_mods(spec: &ApiSpec) -> Vec<(String, String)> {
                     HttpMethod::Patch => "patch",
                     HttpMethod::Delete => "delete",
                 };
+                let signature = if route.signature {
+                    ".route_layer(roze_http::middleware::from_fn(roze_middleware::signature::verify_request))"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "        .route(\"{}\", {}(handler::{}::{}))\n",
+                    "        .route(\"{}\", {}(handler::{}::{}){signature})\n",
                     roze_http_route_path(&full_route_path_for_route(spec, route)),
                     routing_fn,
                     group,

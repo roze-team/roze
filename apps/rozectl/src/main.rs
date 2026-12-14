@@ -2748,7 +2748,18 @@ fn format_api_spec(spec: &parser::ApiSpec) -> String {
         out.push_str(")\n\n");
     }
 
-    if spec.rest_routes.iter().all(|route| route.server.is_none()) {
+    let signing = spec
+        .server
+        .as_ref()
+        .is_some_and(|server| server.signature.is_some())
+        || spec.rest_routes.iter().any(|route| {
+            route.signature
+                || route
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| server.signature.is_some())
+        });
+    if signing || spec.rest_routes.iter().all(|route| route.server.is_none()) {
         if let Some(server) = &spec.server {
             render_api_server_block(&mut out, server, "");
             out.push('\n');
@@ -2757,7 +2768,11 @@ fn format_api_spec(spec: &parser::ApiSpec) -> String {
 
     out.push_str(&format!("service {} {{\n", spec.service));
     for route in &spec.rest_routes {
-        if let Some(server) = &route.server {
+        if signing {
+            let mut server = route.server.clone().unwrap_or_default();
+            server.signature = Some(route.signature);
+            render_api_server_block(&mut out, &server, "    ");
+        } else if let Some(server) = &route.server {
             render_api_server_block(&mut out, server, "    ");
         }
         if route.responses.status.is_some() || !route.responses.descriptions.is_empty() {
@@ -2855,6 +2870,9 @@ fn render_api_server_block(out: &mut String, server: &parser::ServerSpec, indent
     }
     if let Some(jwt) = &server.jwt {
         out.push_str(&format!("{indent}    jwt: {jwt}\n"));
+    }
+    if let Some(signature) = server.signature {
+        out.push_str(&format!("{indent}    signature: {signature}\n"));
     }
     if !server.middlewares.is_empty() {
         out.push_str(&format!(
@@ -3640,6 +3658,11 @@ fn check_rest_routes(
                 "REST route {key} response representation changed: {} -> {}",
                 if old_route.maud { "Maud HTML" } else { "JSON" },
                 if new_route.maud { "Maud HTML" } else { "JSON" }
+            )));
+        }
+        if !old_route.signature && new_route.signature {
+            issues.push(breaking(format!(
+                "REST route {key} now requires a request signature"
             )));
         }
     }
@@ -7806,5 +7829,65 @@ type (
         assert!(contract
             .iter()
             .any(|issue| issue.detail.contains("response representation changed")));
+    }
+    #[test]
+    fn api_signing_keeps_group_scope_through_format_and_generation() {
+        let source = r#"
+@server (
+    signature: true
+)
+service orders {
+    @server (
+        prefix: /private
+        jwt: Auth
+    )
+    @handler create
+    post /orders
+}
+@server (
+    signature: false
+)
+service orders {
+    @handler list
+    get /orders
+}
+"#;
+        let spec = parser::parse_api(source).unwrap();
+        assert!(spec.rest_routes[0].signature);
+        assert!(!spec.rest_routes[1].signature);
+        let formatted = parser::parse_api(&format_api_spec(&spec)).unwrap();
+        let routes = generator::rest::render_route_group_mods(&formatted);
+        let output = routes
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(output.matches("signature::verify_request").count(), 1);
+        assert!(output.contains("::create).route_layer"));
+        assert!(!output.contains("::list).route_layer"));
+        let doc = generator::openapi_document(&formatted);
+        let auth = &doc["paths"]["/private/orders"]["post"]["security"][0];
+        assert!(auth["bearerAuth"].is_array());
+        assert!(auth["rozeSignature"].is_array());
+        assert!(doc["paths"]["/orders"]["get"]["security"].is_null());
+        assert!(
+            parser::parse_api(&source.replace("signature: true", "signature: optional")).is_err()
+        );
+
+        let groups = source
+            .replacen("@server (\n    signature: true\n)\n", "", 1)
+            .replace(
+                "prefix: /private",
+                "prefix: /private\n        signature: true",
+            )
+            .replace("@server (\n    signature: false\n)\n", "");
+        let groups = parser::parse_api(&groups).unwrap();
+        assert!(groups.rest_routes[0].signature);
+        assert!(!groups.rest_routes[1].signature);
+        let unsigned =
+            parser::parse_api(&source.replace("signature: true", "signature: false")).unwrap();
+        assert!(check_contract_breaking_changes(&unsigned, &spec)
+            .iter()
+            .any(|issue| issue.detail.contains("requires a request signature")));
     }
 }

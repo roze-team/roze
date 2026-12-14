@@ -2654,6 +2654,13 @@ fn quote_yaml_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+const SIGNATURE_HEADERS: [(&str, &str); 4] = [
+    ("rozeKeyId", "X-Roze-Key-Id"),
+    ("rozeTimestamp", "X-Roze-Timestamp"),
+    ("rozeNonce", "X-Roze-Nonce"),
+    ("rozeSignature", "X-Roze-Signature"),
+];
+
 pub fn openapi_document(spec: &ApiSpec) -> serde_json::Value {
     let mut paths = serde_json::Map::<String, serde_json::Value>::new();
     for route in &spec.rest_routes {
@@ -2678,20 +2685,37 @@ pub fn openapi_document(spec: &ApiSpec) -> serde_json::Value {
 
     let mut components = serde_json::Map::new();
     components.insert("schemas".to_string(), serde_json::Value::Object(schemas));
+    let mut security_schemes = serde_json::Map::new();
     if spec
         .rest_routes
         .iter()
         .any(|route| !route.websocket && route_has_jwt(spec, route))
     {
+        security_schemes.insert(
+            "bearerAuth".to_string(),
+            serde_json::json!({
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT"
+            }),
+        );
+    }
+    if spec.rest_routes.iter().any(|route| route.signature) {
+        for (scheme, header) in SIGNATURE_HEADERS {
+            security_schemes.insert(
+                scheme.to_string(),
+                serde_json::json!({
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": header
+                }),
+            );
+        }
+    }
+    if !security_schemes.is_empty() {
         components.insert(
             "securitySchemes".to_string(),
-            serde_json::json!({
-                "bearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "bearerFormat": "JWT"
-                }
-            }),
+            serde_json::Value::Object(security_schemes),
         );
     }
 
@@ -2718,16 +2742,22 @@ fn openapi_operation(spec: &ApiSpec, route: &crate::parser::RestRoute) -> serde_
     if let Some(doc) = &route.doc {
         operation.insert("summary".to_string(), serde_json::json!(doc));
     }
+    let mut security = serde_json::Map::new();
     if route_has_jwt(spec, route)
         || route
             .middlewares
             .iter()
             .any(|mw| mw == "auth" || mw == "jwt")
     {
-        operation.insert(
-            "security".to_string(),
-            serde_json::json!([{ "bearerAuth": [] }]),
-        );
+        security.insert("bearerAuth".to_string(), serde_json::json!([]));
+    }
+    if route.signature {
+        for (scheme, _) in SIGNATURE_HEADERS {
+            security.insert(scheme.to_string(), serde_json::json!([]));
+        }
+    }
+    if !security.is_empty() {
+        operation.insert("security".to_string(), serde_json::json!([security]));
     }
     if !route.permissions.is_empty() {
         operation.insert(
@@ -19319,6 +19349,7 @@ tonic = "0.14.6"
             responses: Default::default(),
             websocket: false,
             maud: false,
+            signature: false,
             middlewares: Vec::new(),
             permissions: Vec::new(),
             server: None,

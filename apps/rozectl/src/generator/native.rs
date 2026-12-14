@@ -1623,12 +1623,16 @@ fn info_pair_json(pair: &InfoPair) -> serde_json::Value {
 }
 
 fn server_json(server: &ServerSpec) -> serde_json::Value {
-    serde_json::json!({
+    let mut data = serde_json::json!({
         "prefix": server.prefix,
         "group": server.group,
         "middlewares": server.middlewares,
         "jwt": server.jwt,
-    })
+    });
+    if let Some(signature) = server.signature {
+        data["signature"] = serde_json::json!(signature);
+    }
+    data
 }
 
 fn type_json(ty: &TypeDef) -> serde_json::Value {
@@ -1650,7 +1654,7 @@ fn field_json(field: &Field) -> serde_json::Value {
 }
 
 fn route_json(route: &RestRoute) -> serde_json::Value {
-    serde_json::json!({
+    let mut data = serde_json::json!({
         "handler": route.handler,
         "doc": route.doc,
         "websocket": route.websocket,
@@ -1661,7 +1665,11 @@ fn route_json(route: &RestRoute) -> serde_json::Value {
         "path": route.path,
         "request": route.request,
         "response": route.response,
-    })
+    });
+    if route.signature {
+        data["signature"] = serde_json::json!(true);
+    }
+    data
 }
 
 fn rpc_method_json(method: &RpcMethod) -> serde_json::Value {

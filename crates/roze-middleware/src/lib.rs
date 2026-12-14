@@ -22,6 +22,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 
 mod http_observation;
+pub mod signature;
 use http_observation::{inject_request_context, observe_http_request, HttpObservationConfig};
 
 static ROUTE_BREAKERS: OnceLock<BreakerRegistry> = OnceLock::new();

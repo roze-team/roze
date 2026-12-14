@@ -17,6 +17,7 @@ pub struct ServerSpec {
     pub group: Option<String>,
     pub middlewares: Vec<String>,
     pub jwt: Option<String>,
+    pub signature: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,7 @@ pub struct RestRoute {
     pub responses: RouteResponses,
     pub websocket: bool,
     pub maud: bool,
+    pub signature: bool,
     pub middlewares: Vec<String>,
     pub permissions: Vec<String>,
     pub server: Option<ServerSpec>,
@@ -313,7 +315,17 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                         }
                         route.middlewares = std::mem::take(&mut current_middlewares);
                         route.permissions = std::mem::take(&mut current_permissions);
-                        route.server = current_server.clone();
+                        route.signature = current_server
+                            .as_ref()
+                            .and_then(|config| config.signature)
+                            .or_else(|| server.as_ref().and_then(|config| config.signature))
+                            .unwrap_or_default();
+                        route.server = current_server.clone().or_else(|| {
+                            server
+                                .as_ref()
+                                .filter(|config| config.signature.is_some())
+                                .cloned()
+                        });
                         rest_routes.push(route);
                         continue;
                     }
@@ -325,6 +337,10 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                 }
 
                 if server.is_none() && service_server.is_some() {
+                    // An inner group's signature setting does not apply to other groups.
+                    if let Some(inferred) = &mut service_server {
+                        inferred.signature = None;
+                    }
                     server = service_server;
                 }
             } else {
@@ -348,7 +364,15 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
             continue;
         }
 
-        if let Some(route) = parse_rest_route(line, line_no)? {
+        if let Some(mut route) = parse_rest_route(line, line_no)? {
+            route.signature = server
+                .as_ref()
+                .and_then(|config| config.signature)
+                .unwrap_or_default();
+            route.server = server
+                .as_ref()
+                .filter(|config| config.signature.is_some())
+                .cloned();
             rest_routes.push(route);
             continue;
         }
@@ -452,6 +476,7 @@ fn parse_rest_route(line: &str, line_no: usize) -> Result<Option<RestRoute>, Par
         responses: RouteResponses::default(),
         websocket: false,
         maud: false,
+        signature: false,
         middlewares: Vec::new(),
         permissions: Vec::new(),
         server: None,
@@ -487,13 +512,20 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
             "prefix" => server.prefix = Some(value.to_string()),
             "group" => server.group = Some(value.to_string()),
             "jwt" => server.jwt = Some(value.to_string()),
+            "signature" => {
+                server.signature = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return invalid(line_no, "`signature` must be true or false"),
+                });
+            }
             "middleware" | "middlewares" => {
                 server.middlewares.extend(parse_name_list(value));
             }
             _ => {
                 return invalid(
                     line_no,
-                    "unsupported @server key; expected `prefix`, `group`, `jwt` or `middleware`",
+                    "unsupported @server key; expected `prefix`, `group`, `jwt`, `signature` or `middleware`",
                 )
             }
         }
