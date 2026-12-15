@@ -1139,10 +1139,13 @@ impl GatewayRuntime {
             return self.finish_response(Some(route), &method, outcome, started, response);
         }
 
+        let connection_headers = connection_options(request.headers());
         let headers = request
             .headers()
             .iter()
-            .filter(|(name, _)| !is_hop_by_hop_header(name.as_str()))
+            .filter(|(name, _)| {
+                !is_hop_by_hop_header(name.as_str()) && !connection_headers.contains(*name)
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect::<Vec<_>>();
         let query = request.uri().query().map(str::to_string);
@@ -1437,10 +1440,13 @@ impl GatewayRuntime {
         };
         let status =
             StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let connection_headers = connection_options(response.headers());
         let response_headers = response
             .headers()
             .iter()
-            .filter(|(name, _)| !is_hop_by_hop_header(name.as_str()))
+            .filter(|(name, _)| {
+                !is_hop_by_hop_header(name.as_str()) && !connection_headers.contains(*name)
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect::<Vec<_>>();
         if is_sse_response(status, response.headers()) {
@@ -3224,10 +3230,32 @@ fn pick_weighted_instance(instances: &[ServiceInstance], cursor: u64) -> Option<
     instances.last()
 }
 
+fn connection_options(headers: &http::HeaderMap) -> std::collections::HashSet<http::HeaderName> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|name| http::HeaderName::from_bytes(name.trim_ascii()).ok())
+        .collect()
+}
+
+#[test]
+fn proxy_strips_each_connection_option() {
+    let mut headers = http::HeaderMap::new();
+    headers.append(header::CONNECTION, "keep-alive, X-Private".parse().unwrap());
+    headers.append(header::CONNECTION, "X-Other".parse().unwrap());
+    let options = connection_options(&headers);
+    assert!(options.contains(&http::HeaderName::from_static("x-private")));
+    assert!(options.contains(&http::HeaderName::from_static("x-other")));
+    assert!(!options.contains(&header::CONTENT_TYPE));
+    assert!(is_hop_by_hop_header("Proxy-Connection"));
+}
+
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
+            | "proxy-connection"
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"

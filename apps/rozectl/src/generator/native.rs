@@ -1629,6 +1629,18 @@ fn server_json(server: &ServerSpec) -> serde_json::Value {
         "middlewares": server.middlewares,
         "jwt": server.jwt,
     });
+    if let Some(ms) = server.timeout_ms {
+        data["timeoutMs"] = ms.into();
+    }
+    if let Some(bytes) = server.max_bytes {
+        data["maxBytes"] = bytes.into();
+    }
+    if let Some(sse) = server.sse {
+        data["sse"] = sse.into();
+    }
+    if let Some(key) = &server.jwt_transition {
+        data["jwtTrans"] = key.clone().into();
+    }
     if let Some(signature) = server.signature {
         data["signature"] = serde_json::json!(signature);
     }
@@ -1650,6 +1662,7 @@ fn field_json(field: &Field) -> serde_json::Value {
         "source": field_source_name(field.source),
         "wire_name": field.wire_name,
         "validate": field.validate,
+        "wireOptions": field.wire_options,
     })
 }
 
@@ -1890,6 +1903,7 @@ fn parse_proto_field(line: &str) -> anyhow::Result<Option<Field>> {
         source: FieldSource::Auto,
         wire_name: Some(name.trim_end_matches(';').to_string()),
         validate: None,
+        wire_options: String::new(),
     }))
 }
 

@@ -2739,6 +2739,14 @@ fn openapi_operation(spec: &ApiSpec, route: &crate::parser::RestRoute) -> serde_
             .unwrap_or_else(|| rest::handler_name_for_openapi(&route.method, &route.path))),
     );
     operation.insert("tags".to_string(), serde_json::json!([spec.service]));
+    if let Some(server) = &route.server {
+        if let Some(ms) = server.timeout_ms {
+            operation.insert("x-timeout-ms".into(), ms.into());
+        }
+        if let Some(bytes) = server.max_bytes {
+            operation.insert("x-max-bytes".into(), bytes.into());
+        }
+    }
     if let Some(doc) = &route.doc {
         operation.insert("summary".to_string(), serde_json::json!(doc));
     }
@@ -2829,6 +2837,8 @@ fn openapi_operation(spec: &ApiSpec, route: &crate::parser::RestRoute) -> serde_
     let description = route.responses.description();
     let success = if !route.documents_response_body() {
         serde_json::json!({ "description": description })
+    } else if route.sse() {
+        serde_json::json!({"description":description,"content":{"text/event-stream":{"schema":{"type":"string"}}}})
     } else if route.maud {
         serde_json::json!({
             "description": description,
@@ -2912,6 +2922,7 @@ fn route_has_jwt(spec: &ApiSpec, route: &crate::parser::RestRoute) -> bool {
         .and_then(|server| server.jwt.as_ref())
         .or_else(|| spec.server.as_ref().and_then(|server| server.jwt.as_ref()))
         .is_some()
+        || route.transition().is_some()
 }
 
 fn openapi_type_schema_for_spec(spec: &ApiSpec, ty: &crate::parser::TypeDef) -> serde_json::Value {
@@ -3043,9 +3054,10 @@ fn openapi_field_schema(field: &crate::parser::Field) -> serde_json::Value {
 }
 
 fn openapi_field_is_optional(field: &crate::parser::Field) -> bool {
-    field.validate.as_deref().is_some_and(|rules| {
-        openapi_has_rule(rules, "optional") || openapi_has_rule(rules, "omitempty")
-    })
+    field.wire_option("optional").is_some()
+        || field.validate.as_deref().is_some_and(|rules| {
+            openapi_has_rule(rules, "optional") || openapi_has_rule(rules, "omitempty")
+        })
 }
 
 fn apply_openapi_rules(schema: &mut serde_json::Value, rules: &str) {
@@ -12445,12 +12457,13 @@ fn logic_group_prelude_rs(group: &str) -> String {
 }
 
 pub(super) fn field_is_optional(field: &crate::parser::Field) -> bool {
-    field.validate.as_deref().is_some_and(|rules| {
-        rules
-            .split(',')
-            .map(str::trim)
-            .any(|rule| matches!(rule, "optional" | "omitempty"))
-    })
+    field.wire_option("optional").is_some()
+        || field.validate.as_deref().is_some_and(|rules| {
+            rules
+                .split(',')
+                .map(str::trim)
+                .any(|rule| matches!(rule, "optional" | "omitempty"))
+        })
 }
 
 fn spec_uses_idempotency(spec: &ApiSpec) -> bool {

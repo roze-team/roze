@@ -120,6 +120,25 @@
 
 ## 6. go-zero parity matrix and migration track
 
+<a id="december-sync"></a>
+
+### 2026-12-15 对齐清单
+
+| 范围 | 实现和测试入口 | 验收边界 |
+| --- | --- | --- |
+| HTTP 代理 | `roze-gateway` 的 `connection_options`、`proxy_strips_each_connection_option` | 请求和响应均过滤固定字段以及每行 Connection 声明的字段 |
+| 路由组 | [示例](../apps/rozectl/tests/fixtures/route-policy.api)、`generates_scoped_route_policies` | 路由层超时、字节上限、JWT 过渡、SSE、OpenAPI |
+| 映射 | `roze-http/src/mapping.rs` 和生成器校验 | JSON 同级字段依赖、继承、范围及非有限浮点值 |
+| Redis | `roze-redis/src/bloom.rs` | 单测校验散列和参数。真实 BITFIELD 与 ZADD NX 需独立 Redis |
+| 并发、时间和 IO | `roze-utils/src/execution.rs`、`io.rs` | 有界并发、批处理、时间轮、滑动窗口和文件边界 |
+| 竞争基准、长稳 | `competitive-runner-preflight.js`、`production-soak-preflight.sh` | 本地 Windows 未通过 Linux 预检。须在固定 runner 执行，再记录结果 |
+
+基准先运行 `node scripts/competitive-baseline-verify.js`。真实 Redis 验收仅使用
+隔离测试库，设置 `ROZE_TEST_REDIS_URL` 后运行
+`cargo test -p roze-redis redis_bitmap_and_sorted_set -- --ignored`。
+撤销时可单独移除新增路由声明并重新生成代码。SSE 的业务逻辑文件由应用维护，
+应同时恢复对应函数签名。布隆过滤器使用独立版本前缀，停止调用即可停用。
+
 The comparison must record capability, evidence, and ecosystem maturity as
 separate columns.  A capability is not marked as surpassed until its evidence
 artifact is reproducible on the pinned runner.

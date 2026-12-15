@@ -4905,6 +4905,7 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
 ]
 
@@ -5150,6 +5151,11 @@ dependencies = [
 [[package]]
 name = "roze-utils"
 version = "1.0.0"
+dependencies = [
+ "futures-util",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "roze-validation"
@@ -6849,6 +6855,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

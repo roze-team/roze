@@ -1,0 +1,33 @@
+type Input {
+    Dep string `json:"dep,optional"`
+    X int `json:"x,optional=dep,range=[1:10]"`
+}
+
+type Filter {
+    Name string `query:"name,optional"`
+    Ratio float64 `query:"ratio,optional=name,range=[0:1]"`
+    Price double `query:"price" validate:"gte=0,lte=100"`
+}
+
+type Output {
+    Value string `json:"value"`
+}
+
+service policy-api {
+    @server (
+        group: events
+        timeout: 3s
+        maxBytes: 4096
+        jwtTrans: previous
+        sse: true
+    )
+    @handler Watch
+    get /watch (Filter) returns (Output)
+
+    @server (
+        group: writes
+        maxBytes: 1024
+    )
+    @handler Save
+    post /save (Input) returns (Output)
+}

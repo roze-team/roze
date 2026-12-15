@@ -137,7 +137,28 @@ pub struct NamespacedRedisClient {
     namespace: RedisNamespace,
 }
 
+mod bloom;
+pub use bloom::BloomFilter;
+
 impl NamespacedRedisClient {
+    /// Returns true only when a new member was inserted. Existing scores never change.
+    pub async fn zadd_nx_float(
+        &self,
+        key: &str,
+        score: f64,
+        member: &[u8],
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(score.is_finite(), "score must be finite");
+        let mut conn = self.client.connection().await?;
+        Ok(redis::cmd("ZADD")
+            .arg(self.key(key))
+            .arg("NX")
+            .arg(score)
+            .arg(member)
+            .query_async::<bool>(&mut conn)
+            .await?)
+    }
+
     pub fn key(&self, key: &str) -> String {
         format!("{}:{}", self.namespace.namespace, key)
     }

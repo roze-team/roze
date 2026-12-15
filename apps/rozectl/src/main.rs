@@ -2874,6 +2874,18 @@ fn render_api_server_block(out: &mut String, server: &parser::ServerSpec, indent
     if let Some(signature) = server.signature {
         out.push_str(&format!("{indent}    signature: {signature}\n"));
     }
+    if let Some(ms) = server.timeout_ms {
+        out.push_str(&format!("{indent}    timeout: {ms}ms\n"));
+    }
+    if let Some(bytes) = server.max_bytes {
+        out.push_str(&format!("{indent}    maxBytes: {bytes}\n"));
+    }
+    if let Some(sse) = server.sse {
+        out.push_str(&format!("{indent}    sse: {sse}\n"));
+    }
+    if let Some(key) = &server.jwt_transition {
+        out.push_str(&format!("{indent}    jwtTrans: {key}\n"));
+    }
     if !server.middlewares.is_empty() {
         out.push_str(&format!(
             "{indent}    middleware: {}\n",
@@ -2921,7 +2933,12 @@ fn push_api_field_tag(tags: &mut Vec<String>, name: &str, field: &parser::Field)
         .as_deref()
         .or(field.json_name.as_deref())
         .unwrap_or(field.name.as_str());
-    tags.push(format!("{name}:\"{wire_name}\""));
+    let suffix = if field.wire_options.is_empty() {
+        String::new()
+    } else {
+        format!(",{}", field.wire_options)
+    };
+    tags.push(format!("{name}:\"{wire_name}{suffix}\""));
 }
 
 fn normalize_line_endings(source: &str) -> String {
@@ -3658,6 +3675,27 @@ fn check_rest_routes(
                 "REST route {key} response representation changed: {} -> {}",
                 if old_route.maud { "Maud HTML" } else { "JSON" },
                 if new_route.maud { "Maud HTML" } else { "JSON" }
+            )));
+        }
+        if old_route.sse() != new_route.sse() {
+            issues.push(breaking(format!(
+                "REST route {key} changed event stream mode"
+            )));
+        }
+        if old_route.transition() != new_route.transition() && new_route.transition().is_some() {
+            issues.push(breaking(format!(
+                "REST route {key} changed JWT transition key"
+            )));
+        }
+        let old_bytes = old_route.server.as_ref().and_then(|s| s.max_bytes);
+        if new_route
+            .server
+            .as_ref()
+            .and_then(|s| s.max_bytes)
+            .is_some_and(|limit| old_bytes.is_none_or(|old| limit < old))
+        {
+            issues.push(breaking(format!(
+                "REST route {key} reduced request body limit"
             )));
         }
         if !old_route.signature && new_route.signature {

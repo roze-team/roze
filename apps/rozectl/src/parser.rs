@@ -18,6 +18,20 @@ pub struct ServerSpec {
     pub middlewares: Vec<String>,
     pub jwt: Option<String>,
     pub signature: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    pub max_bytes: Option<usize>,
+    pub sse: Option<bool>,
+    pub jwt_transition: Option<String>,
+}
+
+impl ServerSpec {
+    fn has_policy(&self) -> bool {
+        self.signature.is_some()
+            || self.timeout_ms.is_some()
+            || self.max_bytes.is_some()
+            || self.sse.is_some()
+            || self.jwt_transition.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +65,7 @@ pub struct Field {
     pub source: FieldSource,
     pub wire_name: Option<String>,
     pub validate: Option<String>,
+    pub wire_options: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +109,14 @@ impl RouteResponses {
 }
 
 impl RestRoute {
+    pub fn sse(&self) -> bool {
+        self.server.as_ref().and_then(|s| s.sse).unwrap_or(false)
+    }
+
+    pub fn transition(&self) -> Option<&str> {
+        self.server.as_ref()?.jwt_transition.as_deref()
+    }
+
     pub fn documents_response_body(&self) -> bool {
         !matches!(self.responses.status(), 100..=199 | 204 | 205 | 304)
             && (self.responses.status.is_none()
@@ -323,9 +346,38 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                         route.server = current_server.clone().or_else(|| {
                             server
                                 .as_ref()
-                                .filter(|config| config.signature.is_some())
+                                .filter(|config| config.has_policy())
                                 .cloned()
                         });
+                        if let (Some(group), Some(base)) = (&mut route.server, &server) {
+                            group.timeout_ms = group.timeout_ms.or(base.timeout_ms);
+                            group.max_bytes = group.max_bytes.or(base.max_bytes);
+                            group.sse = group.sse.or(base.sse);
+                            if group.jwt_transition.is_none() && group.jwt.is_none() {
+                                group.jwt_transition.clone_from(&base.jwt_transition);
+                            }
+                        }
+                        if route.sse()
+                            && (route.websocket || route.maud || route.method == HttpMethod::Head)
+                        {
+                            return invalid(
+                                svc_line_no,
+                                "SSE cannot be combined with WebSocket, Maud or HEAD",
+                            );
+                        }
+                        if route.sse()
+                            && route
+                                .middlewares
+                                .iter()
+                                .chain(route.server.iter().flat_map(|s| &s.middlewares))
+                                .chain(server.iter().flat_map(|s| &s.middlewares))
+                                .any(|m| m.eq_ignore_ascii_case("idempotency"))
+                        {
+                            return invalid(
+                                svc_line_no,
+                                "SSE responses cannot be replayed by idempotency middleware",
+                            );
+                        }
                         rest_routes.push(route);
                         continue;
                     }
@@ -340,6 +392,10 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                     // An inner group's signature setting does not apply to other groups.
                     if let Some(inferred) = &mut service_server {
                         inferred.signature = None;
+                        inferred.timeout_ms = None;
+                        inferred.max_bytes = None;
+                        inferred.sse = None;
+                        inferred.jwt_transition = None;
                     }
                     server = service_server;
                 }
@@ -371,8 +427,21 @@ pub fn parse_api(source: &str) -> Result<ApiSpec, ParseError> {
                 .unwrap_or_default();
             route.server = server
                 .as_ref()
-                .filter(|config| config.signature.is_some())
+                .filter(|config| config.has_policy())
                 .cloned();
+            if route.sse()
+                && (route.method == HttpMethod::Head
+                    || route
+                        .server
+                        .iter()
+                        .flat_map(|s| &s.middlewares)
+                        .any(|m| m.eq_ignore_ascii_case("idempotency")))
+            {
+                return invalid(
+                    line_no,
+                    "SSE requires a response body and cannot use idempotency",
+                );
+            }
             rest_routes.push(route);
             continue;
         }
@@ -512,6 +581,23 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
             "prefix" => server.prefix = Some(value.to_string()),
             "group" => server.group = Some(value.to_string()),
             "jwt" => server.jwt = Some(value.to_string()),
+            "jwtTrans" | "jwtTransition" => server.jwt_transition=Some(value.to_owned()),
+            "timeout" => {
+                let Some(ms)=parse_timeout(value) else {
+                    return invalid(line_no,"timeout must be a positive duration in ms, s, m or h");
+                };
+                server.timeout_ms=Some(ms);
+            }
+            "maxBytes" => {
+                let Ok(bytes)=value.parse::<std::num::NonZeroUsize>() else {
+                    return invalid(line_no,"maxBytes must be a positive integer");
+                };
+                server.max_bytes=Some(bytes.get());
+            }
+            "sse" => server.sse=Some(match value {
+                "true"=>true, "false"=>false,
+                _=>return invalid(line_no,"sse must be true or false"),
+            }),
             "signature" => {
                 server.signature = Some(match value {
                     "true" => true,
@@ -525,7 +611,7 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
             _ => {
                 return invalid(
                     line_no,
-                    "unsupported @server key; expected `prefix`, `group`, `jwt`, `signature` or `middleware`",
+                    "unsupported @server key; expected prefix, group, jwt, jwtTrans, signature, middleware, timeout, maxBytes or sse",
                 )
             }
         }
@@ -565,7 +651,37 @@ fn parse_fields_until_brace(
         fields.push(parse_field(field_line, field_line_no)?);
     }
 
+    for field in &fields {
+        if let Some(dep) = field.wire_option("optional").filter(|s| !s.is_empty()) {
+            let key = dep.strip_prefix('!').unwrap_or(dep);
+            if !fields.iter().any(|other| {
+                other.source == field.source
+                    && other.name != field.name
+                    && other.wire_name.as_deref().unwrap_or(&other.name) == key
+            }) {
+                return invalid(
+                    lines[i.saturating_sub(1)].0,
+                    format!("unknown optional dependency {dep} for {}", field.name),
+                );
+            }
+        }
+    }
     Ok(fields)
+}
+
+fn parse_timeout(value: &str) -> Option<u64> {
+    let (n, unit) = value.split_at(value.find(|c: char| !c.is_ascii_digit())?);
+    let factor = match unit {
+        "ms" => 1,
+        "s" => 1000,
+        "m" => 60000,
+        "h" => 3600000,
+        _ => return None,
+    };
+    n.parse::<u64>()
+        .ok()?
+        .checked_mul(factor)
+        .filter(|ms| *ms > 0 && *ms <= i64::MAX as u64)
 }
 
 fn parse_field(line: &str, line_no: usize) -> Result<Field, ParseError> {
@@ -594,6 +710,7 @@ fn parse_field(line: &str, line_no: usize) -> Result<Field, ParseError> {
             source: FieldSource::Auto,
             wire_name: None,
             validate: None,
+            wire_options: String::new(),
         }
     } else {
         let parts = line.split_whitespace().collect::<Vec<_>>();
@@ -612,6 +729,7 @@ fn parse_field(line: &str, line_no: usize) -> Result<Field, ParseError> {
                 source: FieldSource::Auto,
                 wire_name: None,
                 validate: None,
+                wire_options: String::new(),
             }
         } else {
             Field {
@@ -622,10 +740,16 @@ fn parse_field(line: &str, line_no: usize) -> Result<Field, ParseError> {
                 source: FieldSource::Auto,
                 wire_name: None,
                 validate: None,
+                wire_options: String::new(),
             }
         }
     };
 
+    match field.ty.as_str() {
+        "float32" => field.ty = "float".into(),
+        "float64" => field.ty = "double".into(),
+        _ => {}
+    }
     if let Some(value) = parse_tag_value(line, "json") {
         field.json_name = Some(value.clone());
         field.source = FieldSource::Json;
@@ -654,7 +778,76 @@ fn parse_field(line: &str, line_no: usize) -> Result<Field, ParseError> {
         field.validate = Some(value);
     }
 
+    for tag in ["json", "query", "form", "path", "header"] {
+        if let Some(value) = parse_tag_value_full(line, tag) {
+            if let Some((_, options)) = value.split_once(',') {
+                field.wire_options = options.to_owned();
+            }
+        }
+    }
+    if let Some(range) = field.wire_option("range") {
+        if !matches!(
+            field.ty.as_str(),
+            "int"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "uint"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "float"
+                | "double"
+                | "f32"
+                | "f64"
+        ) {
+            return invalid(line_no, "range requires a numeric field");
+        }
+        if !valid_range(range) {
+            return invalid(
+                line_no,
+                "expected finite ordered range=[min:max], with ( or ) for open bounds",
+            );
+        }
+    }
+    if field.wire_option("inherit").is_some() && field.source != FieldSource::Json {
+        return invalid(line_no, "inherit requires a JSON field");
+    }
     Ok(field)
+}
+
+impl Field {
+    pub fn wire_option(&self, name: &str) -> Option<&str> {
+        self.wire_options.split(',').find_map(|opt| {
+            let (key, value) = opt.split_once('=').unwrap_or((opt, ""));
+            (key == name).then_some(value)
+        })
+    }
+}
+
+fn valid_range(range: &str) -> bool {
+    if !range.starts_with(['[', '(']) || !range.ends_with([']', ')']) {
+        return false;
+    }
+    let Some((min, max)) = range[1..range.len() - 1].split_once(':') else {
+        return false;
+    };
+    let bound = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+    match (min, max) {
+        ("", "") => false,
+        ("", v) | (v, "") => bound(v).is_some(),
+        (a, b) => bound(a).zip(bound(b)).is_some_and(|(a, b)| a <= b),
+    }
 }
 
 fn embedded_field_name(ty: &str) -> String {

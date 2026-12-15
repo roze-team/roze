@@ -3042,3 +3042,26 @@ system Git and clears compiler wrappers for its Cargo process. Set
 - Advanced validator tags such as `required_with_all`, `excluded_if`, `uuid`,
   custom validators, nested struct validation, and cross-struct comparison are
   not generated yet.
+
+## Route policies and field mapping
+
+The [route policy example](../../apps/rozectl/tests/fixtures/route-policy.api)
+shows two groups with independent limits. Set these keys inside `@server (...)`.
+
+| Key | Effect |
+| --- | --- |
+| `timeout: 3s` | Positive integer with ms, s, m or h. Covers request handling through response headers. Earlier upstream deadlines still apply. |
+| `maxBytes: 4096` | Positive byte limit. Oversized bodies return 413 before route signature verification. Global limits may be stricter. |
+| `jwtTrans: previous` | Require bearer authentication using the active key or the configured key with ID `previous`. Configure both in the JWT key ring. Remove the old key after rotation. |
+| `sse: true` | Generate an SSE logic stub with one JSON event. Return `roze_http::route_policy::events(stream)` for multiple events. The timeout ends when headers are sent. |
+
+Streaming responses cannot be replayed by idempotency middleware. A route
+cannot combine SSE with Maud, WebSocket or HEAD. The generator preserves
+existing logic files, so adjust their return type when switching to SSE.
+
+Use `json:"dep,optional"` with `json:"x,optional=dep,range=[1:10]"` to
+require both fields together. Omitted optional values take Rust defaults.
+Parentheses make a range bound exclusive. For a nested JSON object,
+`inherit` fills missing members from the enclosing object's same-named
+object. Explicit values win. Inheritance is shallow. The `string` option
+decodes JSON numbers and booleans supplied as strings.

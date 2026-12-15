@@ -235,7 +235,6 @@ pub fn render_handlers(spec: &ApiSpec) -> String {
 
     if spec.rest_routes.iter().any(|route| {
         route_request_spec(spec, route).is_some_and(|spec| spec.has_header)
-            || route_uses_auth(spec, route)
             || route_uses_idempotency(spec, route)
     }) {
         out.push_str(header_extractors_rs());
@@ -245,7 +244,7 @@ pub fn render_handlers(spec: &ApiSpec) -> String {
         .iter()
         .any(|route| route_uses_auth(spec, route))
     {
-        out.push_str(authorize_rs());
+        out.push_str(&authorize_rs(spec));
     }
 
     for route in &spec.rest_routes {
@@ -304,7 +303,6 @@ pub fn render_handler_mod(spec: &ApiSpec) -> String {
     );
     if spec.rest_routes.iter().any(|route| {
         route_request_spec(spec, route).is_some_and(|spec| spec.has_header)
-            || route_uses_auth(spec, route)
             || route_uses_idempotency(spec, route)
     }) {
         out.push_str(header_extractors_rs());
@@ -314,7 +312,7 @@ pub fn render_handler_mod(spec: &ApiSpec) -> String {
         .iter()
         .any(|route| route_uses_auth(spec, route))
     {
-        out.push_str(authorize_rs());
+        out.push_str(&authorize_rs(spec));
     }
 
     out
@@ -403,13 +401,34 @@ pub fn render_route_mod(spec: &ApiSpec) -> String {
     out
 }
 
-fn authorize_rs() -> &'static str {
-    r#"fn authorize(
+fn authorize_rs(spec: &ApiSpec) -> String {
+    let wrapper = if spec
+        .rest_routes
+        .iter()
+        .any(|route| route_uses_auth(spec, route) && route.transition().is_none())
+    {
+        r#"fn authorize(
     headers: &HeaderMap,
     ctx: &ServiceContext,
     request_ctx: &roze_context::Context,
 ) -> Result<roze_context::Context, RozeError> {
-    let jwt = ctx.jwt_config().ok_or(RozeError::Unauthorized)?;
+    authorize_with_previous(headers,ctx,request_ctx,None)
+}
+
+"#
+    } else {
+        ""
+    };
+    let helper = r#"fn authorize_with_previous(
+    headers: &HeaderMap,
+    ctx: &ServiceContext,
+    request_ctx: &roze_context::Context,
+    previous: Option<&str>,
+) -> Result<roze_context::Context, RozeError> {
+    let mut jwt = ctx.jwt_config().ok_or(RozeError::Unauthorized)?;
+    if let Some(previous)=previous {
+        jwt.jwt_keys.retain(|key|key.id==jwt.jwt_active_key_id || key.id==previous);
+    }
     let header_value = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -427,7 +446,8 @@ fn authorize_rs() -> &'static str {
         .with_metadata(roze_context::SCOPE_METADATA_KEY, claims.scopes.join(",")))
 }
 
-"#
+"#;
+    format!("{wrapper}{helper}")
 }
 
 fn report_chart_interface_code() -> &'static str {
@@ -951,8 +971,16 @@ pub fn render_route_group_mods(spec: &ApiSpec) -> Vec<(String, String)> {
                 } else {
                     ""
                 };
+                let mut policy=String::new();
+                if let Some(server)=&route.server {
+                    let ms=server.timeout_ms.unwrap_or_default();
+                    let bytes=server.max_bytes.unwrap_or_default();
+                    if ms!=0 || bytes!=0 {
+                        policy=format!(".route_layer(roze_http::middleware::from_fn(roze_http::route_policy::enforce::<{ms}, {bytes}>))");
+                    }
+                }
                 out.push_str(&format!(
-                    "        .route(\"{}\", {}(handler::{}::{}){signature})\n",
+                    "        .route(\"{}\", {}(handler::{}::{}){signature}{policy})\n",
                     roze_http_route_path(&full_route_path_for_route(spec, route)),
                     routing_fn,
                     group,
@@ -1083,6 +1111,9 @@ pub fn render_logic(spec: &ApiSpec) -> String {
 fn render_logic_fn(route: &RestRoute) -> String {
     let handler = resolved_handler_name(route);
     let mut out = String::new();
+    if route.sse() {
+        return format!("pub async fn {handler}(_ctx: ServiceContext, _request_ctx: roze_context::Context, _req: {}) -> Result<roze_http::HttpResponse, RozeError> {{\n    Ok(roze_http::route_policy::one_event({}::default()))\n}}\n",route.request,route.response);
+    }
     if route.websocket {
         out.push_str(&format!(
             "pub async fn {handler}(ctx: ServiceContext, request_ctx: roze_context::Context, mut socket: roze_http::ws::WebSocket) -> Result<(), RozeError> {{\n",
@@ -1276,6 +1307,18 @@ pub fn render_openapi(spec: &ApiSpec) -> String {
             .unwrap_or_else(|| handler_name(&route.method, &route.path));
 
         out.push_str(&format!("    let op = Operation::new({:?})", operation_id));
+        if let Some(server) = &route.server {
+            if let Some(ms) = server.timeout_ms {
+                out.push_str(&format!(
+                    ".extension(\"x-timeout-ms\", serde_json::json!({ms}u64))"
+                ));
+            }
+            if let Some(bytes) = server.max_bytes {
+                out.push_str(&format!(
+                    ".extension(\"x-max-bytes\", serde_json::json!({bytes}usize))"
+                ));
+            }
+        }
         if let Some(doc) = &route.doc {
             out.push_str(&format!(".summary({:?})", doc));
         }
@@ -1337,6 +1380,8 @@ pub fn render_openapi(spec: &ApiSpec) -> String {
             out.push_str(&format!(
                 ".empty_response(\"{status}\", {description:?});\n"
             ));
+        } else if route.sse() {
+            out.push_str(&format!(".response_with_schema(\"{status}\", {description:?}, \"text/event-stream\", Schema::string());\n"));
         } else if route.maud {
             out.push_str(&format!(
                 ".response_with_schema(\"{status}\", {description:?}, \"text/html\", Schema::string());\n",
@@ -1466,6 +1511,29 @@ fn render_report_chart_openapi(spec: &ApiSpec) -> String {
     )
 }
 
+fn json_rules(
+    spec: &ApiSpec,
+    fields: &[&Field],
+    path: &mut Vec<String>,
+    stack: &mut HashSet<String>,
+    rules: &mut Vec<String>,
+) {
+    for field in fields {
+        let key = field_wire_name(field);
+        if !field.wire_options.is_empty() {
+            rules.push(format!("(&{path:?}, {key:?}, {:?})", field.wire_options));
+        }
+        if let Some(ty) = find_type(spec, &field.ty) {
+            if stack.insert(ty.name.clone()) {
+                path.push(key);
+                json_rules(spec, &expanded_type_fields(spec, ty), path, stack, rules);
+                path.pop();
+                stack.remove(&ty.name);
+            }
+        }
+    }
+}
+
 fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> String {
     if route.websocket {
         return render_websocket_route_handler(spec, route);
@@ -1493,14 +1561,18 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
         matches!(item.key.as_str(), "response" | "response_mode")
             && item.value.eq_ignore_ascii_case("raw")
     });
-    let response_type = if route.maud {
+    let response_type = if route.sse() {
+        "roze_http::HttpResponse".to_string()
+    } else if route.maud {
         "roze_http::Html<String>".to_string()
     } else if raw_response {
         format!("Json<{}>", route.response)
     } else {
         format!("ApiResponse<{}>", route.response)
     };
-    let wrapped_response = if route.maud {
+    let wrapped_response = if route.sse() {
+        "resp"
+    } else if route.maud {
         "{ let render_started = std::time::Instant::now(); let html = resp.into_string(); tracing::info!(event = roze_log::events::HTML_RENDER_COMPLETED, protocol = \"rest\", service = %ctx.config.name, operation = \"html\", response_kind = \"html\", content_type = \"text/html; charset=utf-8\", render_elapsed_ms = render_started.elapsed().as_millis(), request_id = %logic_request_id, trace_id = %logic_trace_id, span_id = logic_span_id.as_deref(), \"HTML rendering completed\"); roze_http::Html(html) }"
     } else if raw_response {
         "Json(resp)"
@@ -1549,11 +1621,21 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
             partial_struct_name(&handler, &request_ty.name, FieldSource::Form)
         ));
     }
-    if route_spec.groups.contains_key(&FieldSource::Json) {
-        params.push(format!(
-            "Json(body): Json<{}>",
-            partial_struct_name(&handler, &request_ty.name, FieldSource::Json)
-        ));
+    let mut rules = Vec::new();
+    let body_type = partial_struct_name(&handler, &request_ty.name, FieldSource::Json);
+    if let Some(fields) = route_spec.groups.get(&FieldSource::Json) {
+        json_rules(
+            spec,
+            fields,
+            &mut Vec::new(),
+            &mut HashSet::new(),
+            &mut rules,
+        );
+        params.push(if rules.is_empty() {
+            format!("Json(body): Json<{body_type}>")
+        } else {
+            "Json(mut raw_body): Json<serde_json::Value>".to_owned()
+        });
     }
 
     out.push_str(&format!(
@@ -1562,7 +1644,12 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
         params = params.join(", "),
         response_type = response_type
     ));
-    if uses_auth {
+    if let Some(ms) = route.server.as_ref().and_then(|s| s.timeout_ms) {
+        out.push_str(&format!("    let budget = std::time::Duration::from_millis({ms});\n    let request_ctx = request_ctx.with_timeout(request_ctx.remaining_timeout().map_or(budget, |left| left.min(budget)));\n"));
+    }
+    if let Some(key) = route.transition() {
+        out.push_str(&format!("    let request_ctx = authorize_with_previous(&headers, &ctx, &request_ctx, Some({key:?}))?;\n"));
+    } else if uses_auth {
         out.push_str("    let request_ctx = authorize(&headers, &ctx, &request_ctx)?;\n");
     }
     out.push_str("    let request_ctx = match client_ip {\n        Some(client_ip) => request_ctx.with_metadata(\"client_ip\", client_ip.to_string()),\n        None => request_ctx,\n    };\n");
@@ -1598,7 +1685,7 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
         FieldSource::Form,
         FieldSource::Json,
     ] {
-        if route_spec.groups.contains_key(&source) {
+        if let Some(fields) = route_spec.groups.get(&source) {
             let var = match source {
                 FieldSource::Path => "path",
                 FieldSource::Query => "query",
@@ -1606,6 +1693,40 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
                 FieldSource::Json => "body",
                 FieldSource::Header | FieldSource::Auto => unreachable!(),
             };
+            if source == FieldSource::Json && !rules.is_empty() {
+                out.push_str(&format!("    roze_http::mapping::apply(&mut raw_body, &[{}])?;\n    let body: {body_type} = serde_json::from_value(raw_body).map_err(|e| RozeError::BadRequest(e.to_string()))?;\n",rules.join(", ")));
+            } else if source != FieldSource::Json {
+                for field in fields {
+                    let access = format!("{var}.{}", rust_field_name(field));
+                    let optional = field.wire_option("optional");
+                    if let Some(dep) = optional.filter(|v| !v.is_empty()) {
+                        let dep_key = dep.strip_prefix('!').unwrap_or(dep);
+                        let present = fields
+                            .iter()
+                            .find(|f| field_wire_name(f) == dep_key)
+                            .map(|f| {
+                                if f.wire_option("optional").is_some() {
+                                    format!("{var}.{}.is_some()", rust_field_name(f))
+                                } else {
+                                    "true".to_owned()
+                                }
+                            })
+                            .unwrap_or_else(|| "false".to_owned());
+                        let op = if dep.starts_with('!') { "==" } else { "!=" };
+                        out.push_str(&format!("    if {access}.is_some() {op} {present} {{ return Err(RozeError::BadRequest(\"invalid field dependency\".into())); }}\n"));
+                    }
+                    if let Some(range) = field.wire_option("range") {
+                        let condition = if optional.is_some() {
+                            format!("{access}.as_ref().is_some_and(|v| !roze_http::mapping::in_range(&v.to_string(),{range:?}))")
+                        } else {
+                            format!(
+                                "!roze_http::mapping::in_range(&{access}.to_string(),{range:?})"
+                            )
+                        };
+                        out.push_str(&format!("    if {condition} {{ return Err(RozeError::BadRequest(\"number outside range\".into())); }}\n"));
+                    }
+                }
+            }
             out.push_str(&format!(
                     "    if let Err(message) = roze_validation::validate_or_message_i18n(&{var}, roze_error::current_locale().as_deref()) {{\n        let err = RozeError::BadRequest(message);\n        roze_middleware::finish_route(route_guard, false, err.code().to_string());\n        return Err(err);\n    }}\n",
                 var = var
@@ -1687,7 +1808,11 @@ fn render_websocket_route_handler(spec: &ApiSpec, route: &crate::parser::RestRou
         params = params.join(", "),
     ));
     if uses_auth {
-        out.push_str("    let request_ctx = authorize(&headers, &ctx, &request_ctx)?;\n");
+        if let Some(key) = route.transition() {
+            out.push_str(&format!("    let request_ctx = authorize_with_previous(&headers, &ctx, &request_ctx, Some({key:?}))?;\n"));
+        } else {
+            out.push_str("    let request_ctx = authorize(&headers, &ctx, &request_ctx)?;\n");
+        }
     }
     out.push_str("    let request_ctx = match client_ip {\n        Some(client_ip) => request_ctx.with_metadata(\"client_ip\", client_ip.to_string()),\n        None => request_ctx,\n    };\n");
     out.push_str(&format!(
@@ -1783,12 +1908,13 @@ fn group_segments(group: &str) -> Vec<String> {
 }
 
 fn route_has_jwt(spec: &ApiSpec, route: &crate::parser::RestRoute) -> bool {
-    route
-        .server
-        .as_ref()
-        .and_then(|server| server.jwt.as_ref())
-        .or_else(|| spec.server.as_ref().and_then(|server| server.jwt.as_ref()))
-        .is_some()
+    route.transition().is_some()
+        || route
+            .server
+            .as_ref()
+            .and_then(|server| server.jwt.as_ref())
+            .or_else(|| spec.server.as_ref().and_then(|server| server.jwt.as_ref()))
+            .is_some()
 }
 
 fn route_uses_auth(spec: &ApiSpec, route: &crate::parser::RestRoute) -> bool {
@@ -1827,7 +1953,7 @@ fn render_partial_struct(name: &str, fields: &[&Field], source: FieldSource) -> 
     out.push_str("#[derive(Debug, Clone, Deserialize, Validate)]\n");
     out.push_str(&format!("pub(crate) struct {} {{\n", name));
     for field in fields {
-        if source == FieldSource::Query {
+        if source == FieldSource::Query || field.wire_option("optional").is_some() {
             out.push_str("    #[serde(default)]\n");
         }
         if field.embedded {
@@ -1841,7 +1967,11 @@ fn render_partial_struct(name: &str, fields: &[&Field], source: FieldSource) -> 
         out.push_str(&format!(
             "    {}: {},\n",
             rust_field_name(field),
-            map_type(&field.ty)
+            if source != FieldSource::Json && field.wire_option("optional").is_some() {
+                format!("Option<{}>", map_type(&field.ty))
+            } else {
+                map_type(&field.ty)
+            }
         ));
     }
     out.push_str("}\n\n");
@@ -1851,6 +1981,42 @@ fn render_partial_struct(name: &str, fields: &[&Field], source: FieldSource) -> 
 fn render_request_validation_checks(fields: &[Field]) -> String {
     let mut out = String::new();
     for field in fields {
+        let expr = format!("req.{}", rust_field_name(field));
+        let mapped = map_type(&field.ty);
+        if field.source == FieldSource::Header {
+            if let Some(dep) = field.wire_option("optional").filter(|s| !s.is_empty()) {
+                let op = if dep.starts_with('!') { "==" } else { "!=" };
+                let key = dep.trim_start_matches('!');
+                out.push_str(&format!("    if {expr}.is_some() {op} headers.contains_key({key:?}) {{ return Err(RozeError::BadRequest(\"invalid header dependency\".into())); }}\n"));
+            }
+            if let Some(range) = field.wire_option("range") {
+                let condition = if field_is_optional(field) {
+                    format!("{expr}.as_ref().is_some_and(|v| !roze_http::mapping::in_range(&v.to_string(),{range:?}))")
+                } else {
+                    format!("!roze_http::mapping::in_range(&{expr}.to_string(),{range:?})")
+                };
+                out.push_str(&format!("    if {condition} {{ return Err(RozeError::BadRequest(\"header outside range\".into())); }}\n"));
+            }
+        }
+        if matches!(mapped.as_str(), "f32" | "f64") {
+            let check = if field.source == FieldSource::Header && field_is_optional(field) {
+                format!("{expr}.is_some_and(|v| !v.is_finite())")
+            } else {
+                format!("!{expr}.is_finite()")
+            };
+            out.push_str(&format!("    if {check} {{\n        let err = RozeError::BadRequest(\"non-finite number\".into());\n        roze_middleware::finish_route(route_guard, false, err.code().to_string());\n        return Err(err);\n    }}\n"));
+            if let Some(rules) = &field.validate {
+                if field.source != FieldSource::Header || !field_is_optional(field) {
+                    out.push_str(&numeric_range_checks(
+                        rules,
+                        &format!("(&{expr})"),
+                        &field.ty,
+                        "number",
+                        "    ",
+                    ));
+                }
+            }
+        }
         out.push_str(&custom_validation_checks(
             field,
             fields,
@@ -1938,7 +2104,7 @@ fn custom_validation_checks(field: &Field, fields: &[Field], expr: &str) -> Stri
     }
     if has_rule(rules, "numeric") {
         out.push_str(&format!(
-            "    if {expr}.parse::<f64>().is_err() {{\n        let err = RozeError::BadRequest(\"{field_label} must be numeric\".to_string());\n        roze_middleware::finish_route(route_guard, false, err.code().to_string());\n        return Err(err);\n    }}\n"
+            "    if !{expr}.parse::<f64>().is_ok_and(f64::is_finite) {{\n        let err = RozeError::BadRequest(\"{field_label} must be numeric\".to_string());\n        roze_middleware::finish_route(route_guard, false, err.code().to_string());\n        return Err(err);\n    }}\n"
         ));
     }
     if has_rule(rules, "lowercase") {
@@ -2078,7 +2244,7 @@ fn dive_element_body(rules: &str, var: &str, ty: &str, field_label: &str, indent
             }
             if has_rule(rules, "numeric") {
                 body.push_str(&format!(
-                    "{indent}if {var}.parse::<f64>().is_err() {{\n{indent}    let err = RozeError::BadRequest(\"{field_label} must be numeric\".to_string());\n{indent}    roze_middleware::finish_route(route_guard, false, err.code().to_string());\n{indent}    return Err(err);\n{indent}}}\n"
+                    "{indent}if !{var}.parse::<f64>().is_ok_and(f64::is_finite) {{\n{indent}    let err = RozeError::BadRequest(\"{field_label} must be numeric\".to_string());\n{indent}    roze_middleware::finish_route(route_guard, false, err.code().to_string());\n{indent}    return Err(err);\n{indent}}}\n"
                 ));
             }
             if has_rule(rules, "lowercase") {
@@ -2091,6 +2257,10 @@ fn dive_element_body(rules: &str, var: &str, ty: &str, field_label: &str, indent
                     "{indent}if {var}.chars().any(|ch| ch.is_lowercase()) {{\n{indent}    let err = RozeError::BadRequest(\"{field_label} must be uppercase\".to_string());\n{indent}    roze_middleware::finish_route(route_guard, false, err.code().to_string());\n{indent}    return Err(err);\n{indent}}}\n"
                 ));
             }
+        }
+        "f32" | "f64" => {
+            body.push_str(&format!("{indent}if !{var}.is_finite() {{\n{indent}    let err = RozeError::BadRequest(\"non-finite number\".into());\n{indent}    roze_middleware::finish_route(route_guard, false, err.code().to_string());\n{indent}    return Err(err);\n{indent}}}\n"));
+            body.push_str(&numeric_range_checks(rules, var, ty, field_label, indent));
         }
         "i64" | "u64" | "i32" | "u32" => {
             body.push_str(&numeric_range_checks(rules, var, ty, field_label, indent));
@@ -2109,6 +2279,21 @@ fn numeric_range_checks(
     indent: &str,
 ) -> String {
     let mut out = String::new();
+    if matches!(map_type(ty).as_str(), "f32" | "f64") {
+        for (rule, op) in [
+            ("min", "<"),
+            ("gte", "<"),
+            ("gt", "<="),
+            ("max", ">"),
+            ("lte", ">"),
+            ("lt", ">="),
+        ] {
+            if let Some(value) = rule_value(rules, rule).filter(|s| is_number_literal(s)) {
+                out.push_str(&format!("{indent}if *{expr} {op} {value}{} {{ return Err(RozeError::BadRequest(\"number outside range\".into())); }}\n",map_type(ty)));
+            }
+        }
+        return out;
+    }
     if has_rule(rules, "nonnegative") && matches!(map_type(ty).as_str(), "i64" | "i32") {
         out.push_str(&format!(
             "{indent}if {expr} < &0 {{\n{indent}    let err = RozeError::BadRequest(\"{field_label} must be non-negative\".to_string());\n{indent}    roze_middleware::finish_route(route_guard, false, err.code().to_string());\n{indent}    return Err(err);\n{indent}}}\n"
@@ -2298,9 +2483,19 @@ fn field_value_expr(
     }
 
     match resolve_field_source(field, route, spec) {
-        FieldSource::Path => format!("path.{}", rust_field_name(field)),
-        FieldSource::Query => format!("query.{}", rust_field_name(field)),
-        FieldSource::Form => format!("form.{}", rust_field_name(field)),
+        source @ (FieldSource::Path | FieldSource::Query | FieldSource::Form) => {
+            let suffix = if field.wire_option("optional").is_some() {
+                ".unwrap_or_default()"
+            } else {
+                ""
+            };
+            let var = match source {
+                FieldSource::Path => "path",
+                FieldSource::Query => "query",
+                _ => "form",
+            };
+            format!("{var}.{}{suffix}", rust_field_name(field))
+        }
         FieldSource::Json => format!("body.{}", rust_field_name(field)),
         FieldSource::Header if field_is_optional(field) => format!(
             "optional_header_value::<{}>(&headers, \"{}\")?",
@@ -2647,8 +2842,8 @@ fn map_type(ty: &str) -> String {
         "uint32" => "u32".to_string(),
         "uint16" => "u16".to_string(),
         "uint8" => "u8".to_string(),
-        "float" => "f32".to_string(),
-        "double" => "f64".to_string(),
+        "float" | "float32" => "f32".to_string(),
+        "double" | "float64" => "f64".to_string(),
         "bool" => "bool".to_string(),
         "json" | "any" => "serde_json::Value".to_string(),
         other => other.to_string(),
@@ -2957,7 +3152,7 @@ fn parse_usize(value: &str) -> Option<usize> {
 
 fn is_number_literal(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() {
+    if !value.parse::<f64>().is_ok_and(f64::is_finite) {
         return false;
     }
     value
@@ -2971,6 +3166,36 @@ mod tests {
     use crate::parser::parse_api;
 
     use super::*;
+
+    #[test]
+    fn generates_scoped_route_policies() {
+        let src = include_str!("../../tests/fixtures/route-policy.api");
+        let spec = parse_api(src).unwrap();
+        assert!(spec.rest_routes[0].sse());
+        assert!(!spec.rest_routes[1].sse());
+        assert_eq!(spec.rest_routes[1].transition(), None);
+        let routes = render_route_group_mods(&spec);
+        let routes = routes.iter().map(|(_, s)| s.as_str()).collect::<String>();
+        assert!(routes.contains("enforce::<3000, 4096>"));
+        assert!(routes.contains("enforce::<0, 1024>"));
+        let handlers = render_handlers(&spec);
+        assert!(handlers.contains("Some(\"previous\")"));
+        assert!(handlers.contains("roze_http::mapping::apply"));
+        assert!(handlers.contains("query.ratio.is_some() != query.name.is_some()"));
+        assert!(handlers.contains("!req.price.is_finite()"));
+        assert!(render_logic(&spec).contains("route_policy::one_event"));
+        let doc = render_openapi(&spec);
+        assert!(doc.contains("text/event-stream"));
+        assert!(doc.contains("x-max-bytes"));
+        for (from, to) in [
+            ("3s", "0s"),
+            ("4096", "0"),
+            ("sse: true", "sse: maybe"),
+            ("[1:10]", "[1:NaN]"),
+        ] {
+            assert!(parse_api(&src.replace(from, to)).is_err());
+        }
+    }
 
     #[test]
     fn renders_mixed_request_sources() {
@@ -3112,7 +3337,7 @@ mod tests {
         assert!(handlers.contains("#[validate(length(min = 1, max = 3))]"));
         assert!(handlers.contains("for item in &req.codes"));
         assert!(handlers.contains("if !req.trace.is_ascii()"));
-        assert!(handlers.contains("if req.amount.parse::<f64>().is_err()"));
+        assert!(handlers.contains("if !req.amount.parse::<f64>().is_ok_and(f64::is_finite)"));
         assert!(handlers.contains("if req.lower_code.chars().any(|ch| ch.is_uppercase())"));
         assert!(handlers.contains("if req.upper_code.chars().any(|ch| ch.is_lowercase())"));
         assert!(!handlers.contains("note:\n    #[validate"));

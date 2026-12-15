@@ -12,6 +12,9 @@ pub fn render_types(types: &[TypeDef]) -> String {
         out.push_str("#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]\n");
         out.push_str(&format!("pub struct {} {{\n", ty.name));
         for field in &ty.fields {
+            if field.wire_option("optional").is_some() {
+                out.push_str("    #[serde(default)]\n");
+            }
             if field.embedded {
                 out.push_str("    #[serde(flatten)]\n");
             } else if let Some(rename) = serde_rename(field) {
@@ -67,8 +70,8 @@ fn map_type(ty: &str) -> String {
         "uint32" => "u32".to_string(),
         "uint16" => "u16".to_string(),
         "uint8" => "u8".to_string(),
-        "float" => "f32".to_string(),
-        "double" => "f64".to_string(),
+        "float" | "float32" => "f32".to_string(),
+        "double" | "float64" => "f64".to_string(),
         "bool" => "bool".to_string(),
         "bytes" => "Vec<u8>".to_string(),
         "json" | "any" => "serde_json::Value".to_string(),
