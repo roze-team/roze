@@ -8,7 +8,7 @@ args=(--locked --features roze-cache/layered)
 for package in "${packages[@]}"; do args+=(-p "$package"); done
 cargo fmt --all --check
 cargo test "${args[@]}" --lib --bins
-cargo clippy "${args[@]}" --lib --bins -- -D warnings
+cargo clippy "${args[@]}" --all-targets -- -D warnings
 if [[ -n "${ROZE_TEST_REDIS_URL:-}" ]]; then
   cargo test "${args[@]}" --lib redis_round_trip -- --ignored
 else

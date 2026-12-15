@@ -190,7 +190,7 @@ mod tests {
     async fn cancellation_wakes_existing_waiters() {
         let group = SingleFlightGroup::new();
         let mut leader =
-            Box::pin(group.do_call("key", || std::future::pending::<Result<u32, String>>()));
+            Box::pin(group.do_call("key", std::future::pending::<Result<u32, String>>));
         let mut follower = Box::pin(group.do_call("key", || async { Ok(42u32) }));
         use std::future::Future;
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
