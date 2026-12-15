@@ -10,6 +10,8 @@ case "$MODE" in
     node "$ROOT/scripts/competitive-input-verify.js"
     ;;
   --run)
+    export ROZE_COMPETITIVE_EXECUTOR="${ROZE_COMPETITIVE_EXECUTOR:-$ROOT/benchmarks/competitive/runners/executor.js}"
+    export ROZE_COMPETITIVE_OUTPUT_DIR="${ROZE_COMPETITIVE_OUTPUT_DIR:-$ROOT/target/competitive}"
     PAIR_RUNNER="$ROOT/benchmarks/competitive/runners/pair.sh"
     if [[ ! -f "$PAIR_RUNNER" ]]; then
       echo "competitive pair runner is missing; refusing to emit a report" >&2

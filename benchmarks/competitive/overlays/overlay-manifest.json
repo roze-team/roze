@@ -4,6 +4,48 @@
     {
       "implementation": "roze",
       "project": "rest",
+      "scenario": "db-cache-aside",
+      "source": "roze-rest/src/logic/get_item/get_item.rs",
+      "target": "src/logic/items/get_item.rs"
+    },
+    {
+      "implementation": "go-zero",
+      "project": "rest",
+      "scenario": "db-cache-aside",
+      "source": "go-zero-rest/internal/logic/getitemlogic.go",
+      "target": "internal/logic/getitemlogic.go"
+    },
+    {
+      "implementation": "roze",
+      "project": "rest",
+      "scenario": "mq-outbox-inbox",
+      "source": "roze-rest/src/logic/persist/persist.rs",
+      "target": "src/logic/events/persist.rs"
+    },
+    {
+      "implementation": "go-zero",
+      "project": "rest",
+      "scenario": "mq-outbox-inbox",
+      "source": "go-zero-rest/internal/logic/persistlogic.go",
+      "target": "internal/logic/persistlogic.go"
+    },
+    {
+      "implementation": "roze",
+      "project": "rpc",
+      "scenario": "registry-slow-node-fault",
+      "source": "roze-rpc/src/logic/echo.rs",
+      "target": "src/logic/echo.rs"
+    },
+    {
+      "implementation": "go-zero",
+      "project": "rpc",
+      "scenario": "registry-slow-node-fault",
+      "source": "go-zero-rpc/internal/logic/echologic.go",
+      "target": "internal/logic/echologic.go"
+    },
+    {
+      "implementation": "roze",
+      "project": "rest",
       "scenario": "rest-json",
       "source": "roze-rest/src/logic/echo/echo.rs",
       "target": "src/logic/echo/echo.rs"
@@ -73,6 +115,14 @@
     }
   ],
   "textReplacements": [
+    {
+      "implementation": "go-zero",
+      "project": "rest",
+      "scenario": "rest-rpc",
+      "target": "internal/handler/rpcechohandler.go",
+      "from": "l := logic.NewRpcEchoLogic(r.Context(), svcCtx)",
+      "to": "ctx, cancel := logic.ForwardContext(r)\n\t\tdefer cancel()\n\t\tl := logic.NewRpcEchoLogic(ctx, svcCtx)"
+    },
     {
       "implementation": "roze",
       "project": "rest",

@@ -163,6 +163,25 @@ function verifySampleDocument(document, expectedImplementation) {
     const primary = primaryField(workload.primaryMetric);
     for (const [index, sample] of scenario.samples.entries()) {
       const label = `${workload.id}.samples[${index}]`;
+      if (workload.id === "rest-rpc" && sample.contextVerified !== true) {
+        reject(`${label} missing context round trip`);
+      }
+      if (workload.id === "db-cache-aside") {
+        finite(sample.cacheHitRatio, `${label}.cacheHitRatio`);
+        if (Math.abs(sample.cacheHitRatio - workload.targetCacheHitRatio) > 0.03) {
+          reject(`${label} cache hit ratio outside tolerance`);
+        }
+      }
+      if (workload.id === "registry-slow-node-fault") {
+        const recoveries = ["etcd", "consul"].map(name => {
+          const value = sample.backends?.[name]?.recoveryTimeMs;
+          finite(value, `${label}.${name}.recoveryTimeMs`, Number.EPSILON);
+          return value;
+        });
+        if (sample.recoveryTimeMs !== Math.max(...recoveries)) {
+          reject(`${label} must use the slower registry recovery`);
+        }
+      }
       finite(sample.durationSeconds, `${label}.durationSeconds`, baseline.measurement.sampleSeconds);
       finite(sample.requestCount, `${label}.requestCount`, 1);
       finite(sample.errorCount, `${label}.errorCount`);
@@ -233,6 +252,9 @@ function verifySampleDocument(document, expectedImplementation) {
         }
       }
       if (workload.primaryMetric === "confirmed_throughput") {
+        if (sample.kafkaAppended !== sample.confirmedCount || sample.requestCount !== sample.confirmedCount) {
+          reject(`${label} Kafka and database confirmation counts must match ingress`);
+        }
         finite(sample.confirmedCount, `${label}.confirmedCount`, 1);
         if (
           !Number.isInteger(sample.confirmedCount) ||

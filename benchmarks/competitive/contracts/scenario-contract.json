@@ -139,11 +139,13 @@
       "datasetRows": 100000,
       "zipfTheta": 0.99,
       "targetCacheHitRatio": 0.9,
+      "cacheHitTolerance": 0.03,
       "cacheKey": "competitive:item:{id}:v1",
       "cacheTtlSeconds": 300,
       "semantics": "cache miss reads PostgreSQL once, fills Redis, and returns the seeded row"
     },
     "mq-outbox-inbox": {
+      "transactionEndpoint": "POST /v1/events",
       "ingressBroker": "nats",
       "ingressSubject": "competitive.orders.v1",
       "egressBroker": "kafka",

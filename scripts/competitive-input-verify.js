@@ -5,7 +5,20 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const root = path.resolve(__dirname, "..");
+const newInputs = [
+  "contracts/persist.sql",
+  "overlays/roze-rest/src/logic/get_item/get_item.rs",
+  "overlays/roze-rest/src/logic/persist/persist.rs",
+  "overlays/go-zero-rest/internal/logic/getitemlogic.go",
+  "overlays/go-zero-rest/internal/logic/persistlogic.go",
+];
 const relativeFiles = [
+  ...["go.mod", "go.sum", "main.go", "fault.go", "mq.go"].map(
+    (file) => "benchmarks/competitive/probes/load/" + file,
+  ),
+  "benchmarks/competitive/runners/executor.js",
+  "benchmarks/competitive/runners/compose.yaml",
+  ...newInputs.map((file) => "benchmarks/competitive/" + file),
   "benchmarks/competitive/baseline.yaml",
   "benchmarks/competitive/workloads.json",
   "benchmarks/competitive/contracts/scenario-contract.json",
@@ -108,15 +121,7 @@ function expectedGeneration() {
       ],
     },
     "go-zero": {
-      rest: [
-        "goctl",
-        "api",
-        "go",
-        "--api",
-        "{restApi}",
-        "--dir",
-        "{restOut}",
-      ],
+      rest: ["goctl", "api", "go", "--api", "{restApi}", "--dir", "{restOut}"],
       rpc: [
         "goctl",
         "rpc",
@@ -134,7 +139,8 @@ function expectedGeneration() {
 }
 
 function verifyDocuments(baseline, workloads, contract, inputs) {
-  if (contract.schemaVersion !== 1) reject("scenario contract schemaVersion must be 1");
+  if (contract.schemaVersion !== 1)
+    reject("scenario contract schemaVersion must be 1");
   if (contract.contractId !== "roze-go-zero-production-competition-v1") {
     reject("unexpected competitive contractId");
   }
@@ -177,7 +183,9 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
   if (contract.correctness.payloadSeed !== workloads.global.payloadSeed) {
     reject("payload seed drift");
   }
-  if (contract.correctness.errorBudgetRatio !== workloads.global.errorBudgetRatio) {
+  if (
+    contract.correctness.errorBudgetRatio !== workloads.global.errorBudgetRatio
+  ) {
     reject("error budget drift");
   }
 
@@ -196,17 +204,43 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
       "faultAfterSeconds",
       "faultDurationSeconds",
     ]) {
-      if (workload[field] !== undefined && scenario[field] !== workload[field]) {
+      if (
+        workload[field] !== undefined &&
+        scenario[field] !== workload[field]
+      ) {
         reject(`${workload.id}.${field} drift`);
       }
     }
-    if (typeof scenario.semantics !== "string" || scenario.semantics.length < 20) {
+    if (
+      typeof scenario.semantics !== "string" ||
+      scenario.semantics.length < 20
+    ) {
       reject(`${workload.id}.semantics must be explicit`);
     }
   }
 
   const api = inputs["competitive.api"];
+  assertEqual(
+    contract.scenarios["db-cache-aside"].cacheHitTolerance,
+    0.03,
+    "cache hit tolerance",
+  );
+  assertEqual(
+    contract.scenarios["mq-outbox-inbox"].transactionEndpoint,
+    "POST /v1/events",
+    "transaction endpoint",
+  );
   for (const fragment of [
+    "INSERT INTO competitive_inbox",
+    "ON CONFLICT (event_id) DO NOTHING",
+    "INSERT INTO competitive_outbox",
+    "INSERT INTO competitive_effects",
+  ]) {
+    if (!inputs["contracts/persist.sql"].includes(fragment))
+      reject(`persist.sql missing ${fragment}`);
+  }
+  for (const fragment of [
+    "post /events (EventRequest) returns (EventResponse)",
     "post /echo (EchoRequest) returns (EchoResponse)",
     "post /rpc-echo (EchoRequest) returns (EchoResponse)",
     "get /items/:id (ItemRequest) returns (ItemResponse)",
@@ -222,7 +256,8 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
     "rpc Echo(EchoRequest) returns (EchoResponse);",
     "bytes payload = 1;",
   ]) {
-    if (!proto.includes(fragment)) reject(`competitive.proto missing ${fragment}`);
+    if (!proto.includes(fragment))
+      reject(`competitive.proto missing ${fragment}`);
   }
   const sql = inputs["items.sql"];
   for (const pattern of [
@@ -260,7 +295,8 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
     "sequence",
     "payload",
   ]) {
-    if (!eventSchema.required.includes(field)) reject(`event schema must require ${field}`);
+    if (!eventSchema.required.includes(field))
+      reject(`event schema must require ${field}`);
   }
   assertEqual(
     eventSchema.properties.payload,
@@ -282,7 +318,9 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
     contract.correctness.requiresExactEcho !== true ||
     contract.correctness.requiresZeroDuplicateEffects !== true
   ) {
-    reject("correctness gates must require exact echo and zero duplicate effects");
+    reject(
+      "correctness gates must require exact echo and zero duplicate effects",
+    );
   }
   assertEqual(
     contract.correctness.requiresContextRoundTrip,
@@ -297,7 +335,8 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
   }
 
   const overlays = JSON.parse(inputs["overlay-manifest.json"]);
-  if (overlays.schemaVersion !== 1) reject("overlay manifest schemaVersion must be 1");
+  if (overlays.schemaVersion !== 1)
+    reject("overlay manifest schemaVersion must be 1");
   const overlayCoverage = new Set(
     overlays.mappings.map(
       (mapping) =>
@@ -311,8 +350,14 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
     "go-zero:rest-json:rest",
     "go-zero:unary-rpc:rpc",
     "go-zero:rest-rpc:rest",
+    ...["roze", "go-zero"].flatMap((name) => [
+      name + ":db-cache-aside:rest",
+      name + ":mq-outbox-inbox:rest",
+      name + ":registry-slow-node-fault:rpc",
+    ]),
   ]) {
-    if (!overlayCoverage.has(required)) reject(`overlay coverage missing ${required}`);
+    if (!overlayCoverage.has(required))
+      reject(`overlay coverage missing ${required}`);
   }
   for (const mapping of overlays.mappings) {
     if (
@@ -352,7 +397,8 @@ function verifyDocuments(baseline, workloads, contract, inputs) {
     "roze:rpc:rpc:\n  addr: 127.0.0.1:4000:rpc:\n  addr: 127.0.0.1:19090",
     "roze:rpc:# advertise_addr: 127.0.0.1:4000:# advertise_addr: 127.0.0.1:19090",
   ]) {
-    if (!replacements.has(required)) reject(`runtime replacement missing ${required}`);
+    if (!replacements.has(required))
+      reject(`runtime replacement missing ${required}`);
   }
   if (
     !inputs["roze-rpc/src/logic/echo.rs"].includes("payload: req.payload") ||
@@ -382,6 +428,12 @@ function loadDocuments(repositoryRoot = root) {
     workloads: JSON.parse(read("benchmarks/competitive/workloads.json")),
     contract: JSON.parse(read(`${contractDir}/scenario-contract.json`)),
     inputs: {
+      ...Object.fromEntries(
+        newInputs.map((file) => [
+          file.replace(/^overlays\//, ""),
+          read("benchmarks/competitive/" + file),
+        ]),
+      ),
       "competitive.api": read(`${contractDir}/competitive.api`),
       "competitive.proto": read(`${contractDir}/competitive.proto`),
       "items.sql": read(`${contractDir}/items.sql`),

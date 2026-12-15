@@ -48,6 +48,12 @@ function rawDocument(implementation, multiplier = 1) {
         (pairStartSeconds + (implementationRunsFirst ? 0 : sampleSeconds)) * 1000;
       const startedAt = new Date(sampleStart).toISOString();
       const sample = {
+        cacheHitRatio: 0.9,
+        contextVerified: true,
+        backends: {
+          etcd: { recoveryTimeMs: primaryValue },
+          consul: { recoveryTimeMs: primaryValue / 2 },
+        },
         startedAt,
         finishedAt: new Date(sampleStart + sampleSeconds * 1000).toISOString(),
         durationSeconds: sampleSeconds,
@@ -67,6 +73,8 @@ function rawDocument(implementation, multiplier = 1) {
       }
       if (workload.primaryMetric === "confirmed_throughput") {
         sample.confirmedCount = Math.round(primaryValue * sample.durationSeconds);
+        sample.kafkaAppended = sample.confirmedCount;
+        sample.requestCount = sample.confirmedCount;
         sample[primary] = sample.confirmedCount / sample.durationSeconds;
       }
       return sample;
@@ -114,6 +122,19 @@ function writePair(roze, goZero) {
 
 test("accepts complete stable raw samples", () => {
   assert.equal(verifySampleDocument(rawDocument("roze"), "roze").implementation, "roze");
+});
+
+test("rejects missing context, cache drift and best-case-only registry data", () => {
+  for (const [id, change, reason] of [
+    ["rest-rpc", { contextVerified: false }, /context round trip/],
+    ["db-cache-aside", { cacheHitRatio: 0.81 }, /cache hit ratio/],
+    ["mq-outbox-inbox", { kafkaAppended: 99999 }, /Kafka and database/],
+    ["registry-slow-node-fault", { recoveryTimeMs: 5 }, /slower registry/],
+  ]) {
+    const doc = rawDocument("roze");
+    Object.assign(doc.scenarios.find(s => s.id === id).samples[0], change);
+    assert.throws(() => verifySampleDocument(doc, "roze"), reason);
+  }
 });
 
 test("rejects unstable primary samples", () => {

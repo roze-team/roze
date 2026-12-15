@@ -9,6 +9,12 @@ info (
 )
 
 type (
+	EventRequest {
+		event string `json:"event"`
+	}
+	EventResponse {
+		accepted bool `json:"accepted"`
+	}
 	EchoRequest {
 		payload string `json:"payload" validate:"required,len=1024"`
 	}
@@ -30,6 +36,9 @@ type (
 	prefix: /v1
 )
 service competitive-api {
+	@handler Persist
+	post /events (EventRequest) returns (EventResponse)
+
 	@handler Echo
 	post /echo (EchoRequest) returns (EchoResponse)
 

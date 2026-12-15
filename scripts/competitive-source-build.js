@@ -11,7 +11,8 @@ const {
   verifyRepository,
 } = require("./competitive-input-verify.js");
 
-const root = path.resolve(__dirname, "..");
+const harness = path.resolve(__dirname, "..");
+const root = path.resolve(process.env.ROZE_COMPETITIVE_ROZE_SOURCE || harness);
 
 function fail(message) {
   throw new Error(message);
@@ -61,8 +62,16 @@ function parseVersion(output, pattern, label) {
 
 function verifyToolchains(expected) {
   const actual = {
-    rust: parseVersion(capture("rustc", ["--version"]), /^rustc ([^\s]+)/, "rustc"),
-    cargo: parseVersion(capture("cargo", ["--version"]), /^cargo ([^\s]+)/, "cargo"),
+    rust: parseVersion(
+      capture("rustc", ["--version"]),
+      /^rustc ([^\s]+)/,
+      "rustc",
+    ),
+    cargo: parseVersion(
+      capture("cargo", ["--version"]),
+      /^cargo ([^\s]+)/,
+      "cargo",
+    ),
     go: parseVersion(capture("go", ["version"]), /\bgo([0-9][^\s]*)/, "go"),
     node: process.versions.node,
     protoc: parseVersion(
@@ -104,7 +113,10 @@ function prepareRozeWorkspace(workspace, projects) {
     workspaceManifest(projects),
     "utf8",
   );
-  fs.copyFileSync(path.join(root, "Cargo.lock"), path.join(workspace, "Cargo.lock"));
+  fs.copyFileSync(
+    path.join(root, "Cargo.lock"),
+    path.join(workspace, "Cargo.lock"),
+  );
   fs.symlinkSync(
     path.join(root, "crates"),
     path.join(workspace, "crates"),
@@ -155,13 +167,21 @@ function artifactManifest(output, metadata) {
 }
 
 function installOverlays(projects) {
-  const overlayRoot = path.join(root, "benchmarks", "competitive", "overlays");
+  const overlayRoot = path.join(
+    harness,
+    "benchmarks",
+    "competitive",
+    "overlays",
+  );
   const manifest = JSON.parse(
     fs.readFileSync(path.join(overlayRoot, "overlay-manifest.json"), "utf8"),
   );
   for (const mapping of manifest.mappings) {
     const project = projects[`${mapping.implementation}:${mapping.project}`];
-    if (!project) fail(`unknown overlay project ${mapping.implementation}:${mapping.project}`);
+    if (!project)
+      fail(
+        `unknown overlay project ${mapping.implementation}:${mapping.project}`,
+      );
     const source = path.resolve(overlayRoot, mapping.source);
     const target = path.resolve(project, mapping.target);
     if (!source.startsWith(`${overlayRoot}${path.sep}`)) {
@@ -170,7 +190,8 @@ function installOverlays(projects) {
     if (!target.startsWith(`${project}${path.sep}`)) {
       fail(`overlay target escapes project: ${mapping.target}`);
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (!fs.existsSync(target))
+      fail(`missing generated overlay target: ${mapping.target}`);
     fs.copyFileSync(source, target);
   }
   for (const replacement of manifest.textReplacements || []) {
@@ -254,7 +275,12 @@ function main() {
     env: { ...process.env, GOTELEMETRY: "off" },
   });
 
-  const contractDir = path.join(root, "benchmarks", "competitive", "contracts");
+  const contractDir = path.join(
+    harness,
+    "benchmarks",
+    "competitive",
+    "contracts",
+  );
   const values = {
     restApi: path.join(contractDir, contract.inputs.restApi),
     rpcProto: path.join(contractDir, contract.inputs.rpcProto),
@@ -290,6 +316,28 @@ function main() {
     "go-zero:rpc": goZeroRpc,
   });
 
+  for (const dir of [
+    path.join(values.restOut, "src/logic/events"),
+    path.join(goZeroRest, "internal/logic"),
+  ]) {
+    fs.copyFileSync(
+      path.join(contractDir, "persist.sql"),
+      path.join(dir, "persist.sql"),
+    );
+  }
+  const restManifest = path.join(values.restOut, "Cargo.toml");
+  const toml = fs.readFileSync(restManifest, "utf8");
+  const extra = [
+    'sqlx = { version = "0.8.6", default-features = false, features = ["postgres","runtime-tokio"] }',
+    "redis.workspace = true",
+  ].filter(
+    (line) =>
+      !new RegExp("^" + line.split(/[. ]/)[0] + "[. =]", "m").test(toml),
+  );
+  fs.writeFileSync(
+    restManifest,
+    toml.replace("[dependencies]", "[dependencies]\n" + extra.join("\n")),
+  );
   const cargoEnvironment = {
     ...process.env,
     CARGO_TARGET_DIR:
@@ -310,7 +358,12 @@ function main() {
   for (const project of [values.restOut, values.rpcOut]) {
     run(
       "cargo",
-      ["check", "--locked", "--manifest-path", path.join(project, "Cargo.toml")],
+      [
+        "check",
+        "--locked",
+        "--manifest-path",
+        path.join(project, "Cargo.toml"),
+      ],
       { env: cargoEnvironment },
     );
   }
@@ -337,6 +390,17 @@ function main() {
       { cwd: project, env: goEnvironment },
     );
     if (project === goZeroRest) {
+      run(
+        "go",
+        [
+          "mod",
+          "edit",
+          "-require=github.com/lib/pq@v1.10.9",
+          "-require=github.com/redis/go-redis/v9@" +
+            goModuleVersion(goZeroMod, "github.com/redis/go-redis/v9"),
+        ],
+        { cwd: project, env: goEnvironment },
+      );
       run("go", ["mod", "edit", "-require=go-zero-rpc@v0.0.0"], {
         cwd: project,
         env: goEnvironment,
@@ -358,12 +422,56 @@ function main() {
     run("go", ["test", "./..."], { cwd: project, env: goEnvironment });
   }
 
+  const release = process.env.ROZE_COMPETITIVE_RELEASE === "1";
+  const profile = release ? "release" : "debug";
+  for (const project of ["rpc", "rest"]) {
+    const crate = "competitive-roze-" + project;
+    run(
+      "cargo",
+      [
+        "build",
+        "--locked",
+        ...(release ? ["--release"] : []),
+        "--manifest-path",
+        path.join(workspace, "apps", crate, "Cargo.toml"),
+      ],
+      { env: cargoEnvironment },
+    );
+    fs.copyFileSync(
+      path.join(cargoEnvironment.CARGO_TARGET_DIR, profile, executable(crate)),
+      path.join(bin, executable("roze-" + project)),
+    );
+    run(
+      "go",
+      [
+        "build",
+        "-trimpath",
+        "-o",
+        path.join(bin, executable("go-zero-" + project)),
+        ".",
+      ],
+      { cwd: project === "rest" ? goZeroRest : goZeroRpc },
+    );
+  }
+  run(
+    "go",
+    [
+      "build",
+      "-mod=readonly",
+      "-trimpath",
+      "-o",
+      path.join(bin, executable("load")),
+      ".",
+    ],
+    { cwd: path.join(harness, "benchmarks/competitive/probes/load") },
+  );
   const manifest = artifactManifest(output, {
+    profile,
     schemaVersion: 1,
     evidenceEligible: false,
     semanticsReady: false,
     reason:
-      "three application scenarios compile, but DB/cache, MQ persistence, context round-trip, fault and correctness probes are not installed",
+      "Structural build only. Live dependency, payload and fault checks run in the paired executor.",
     implementedScenarioOverlays: [
       ...new Set(overlayManifest.mappings.map((mapping) => mapping.scenario)),
     ].sort(),
@@ -387,7 +495,9 @@ if (require.main === module) {
   try {
     main();
   } catch (error) {
-    console.error(`competitive structural source build failed: ${error.message}`);
+    console.error(
+      `competitive structural source build failed: ${error.message}`,
+    );
     process.exit(1);
   }
 }

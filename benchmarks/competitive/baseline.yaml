@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "roze": {
     "repository": "https://github.com/roze-team/roze.git",
-    "revision": "19341825c4efe26808c2ad6c067190a4ad4efbf3"
+    "revision": "15aad12a2253e4591a708ea9f13bb60fccb25623"
   },
   "goZero": {
     "repository": "https://github.com/zeromicro/go-zero.git",
