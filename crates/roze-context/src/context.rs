@@ -122,6 +122,7 @@ struct ContextInner {
     deadline: Mutex<Option<Instant>>,
     retry_budget: Mutex<Option<Arc<AtomicUsize>>>,
     cancelled: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     cancel_reason: Arc<Mutex<Option<CancelReason>>>,
     error: Mutex<Option<String>>,
     values: Mutex<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
@@ -137,6 +138,7 @@ impl ContextInner {
             deadline: Mutex::new(None),
             retry_budget: Mutex::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
             cancel_reason: Arc::new(Mutex::new(None)),
             error: Mutex::new(None),
             values: Mutex::new(HashMap::new()),
@@ -567,7 +569,11 @@ impl Context {
         if let Some(timeout) = self.remaining_timeout() {
             headers.insert(
                 TIMEOUT_HEADER.to_string(),
-                timeout.as_millis().max(1).to_string(),
+                if timeout.is_zero() {
+                    "0".into()
+                } else {
+                    timeout.as_millis().max(1).to_string()
+                },
             );
         }
         if let Some(remaining) = self.retry_budget_remaining() {
@@ -616,7 +622,7 @@ impl Context {
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_millis)
         {
-            ctx = ctx.with_timeout(timeout);
+            ctx = ctx.with_timeout_limit(timeout);
         }
         if let Some(remaining) = retry_budget_from_headers(headers) {
             ctx = ctx.with_retry_budget(remaining);
@@ -655,7 +661,7 @@ impl Context {
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_millis)
         {
-            ctx = ctx.with_timeout(timeout);
+            ctx = ctx.with_timeout_limit(timeout);
         }
         if let Some(remaining) = retry_budget_from_headers(headers) {
             ctx = ctx.with_retry_budget(remaining);
@@ -665,6 +671,50 @@ impl Context {
 
     pub fn with_timeout(&self, timeout: Duration) -> Self {
         self.with_deadline(Instant::now() + timeout)
+    }
+
+    /// Apply a local budget without extending an earlier (even expired) deadline.
+    pub fn with_timeout_limit(&self, timeout: Duration) -> Self {
+        let now = Instant::now();
+        let Some(limit) = now.checked_add(timeout) else {
+            return self.clone();
+        };
+        if self.deadline().is_some_and(|d| d <= limit) {
+            self.clone()
+        } else {
+            self.with_deadline(limit)
+        }
+    }
+
+    /// Stop polling a downstream operation on cancellation or budget exhaustion.
+    /// Dropping a future cannot roll back already committed external effects.
+    pub async fn run_until_cancelled<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> Result<F::Output, CancelReason> {
+        let cancelled = async {
+            let wake = self.inner.wake.notified();
+            if !self.cancelled() {
+                wake.await;
+            }
+            self.cancel_reason().unwrap_or(CancelReason::Canceled)
+        };
+        let deadline = async {
+            if let Some(d) = self.deadline() {
+                tokio::time::sleep_until(d.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        if self.is_expired() {
+            return Err(CancelReason::DeadlineExceeded);
+        }
+        tokio::select! {
+            biased;
+            reason=cancelled=>Err(reason),
+            _=deadline=>Err(CancelReason::DeadlineExceeded),
+            result=operation=>Ok(result),
+        }
     }
 
     pub fn with_deadline(&self, deadline: Instant) -> Self {
@@ -687,25 +737,21 @@ impl Context {
 
     pub fn remaining_timeout(&self) -> Option<Duration> {
         let deadline = self.deadline()?;
-        deadline.checked_duration_since(Instant::now())
+        Some(deadline.saturating_duration_since(Instant::now()))
     }
 
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::SeqCst);
-        *self
-            .inner
-            .cancel_reason
-            .lock()
-            .expect("context cancel mutex poisoned") = Some(CancelReason::Canceled);
+        self.cancel_with_reason(CancelReason::Canceled);
     }
 
     pub fn cancel_with_reason(&self, reason: CancelReason) {
-        self.inner.cancelled.store(true, Ordering::SeqCst);
         *self
             .inner
             .cancel_reason
             .lock()
             .expect("context cancel mutex poisoned") = Some(reason);
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_waiters();
     }
 
     pub fn cancelled(&self) -> bool {
@@ -828,11 +874,48 @@ impl Context {
                 deadline: Mutex::new(deadline),
                 retry_budget: Mutex::new(retry_budget),
                 cancelled,
+                wake: self.inner.wake.clone(),
                 cancel_reason,
                 error: Mutex::new(error),
                 values: Mutex::new(values),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[tokio::test]
+    async fn expired_budget_is_never_reset() {
+        let ctx = Context::background().with_timeout(Duration::ZERO);
+        let child = ctx.with_timeout_limit(Duration::from_secs(10));
+        assert_eq!(child.deadline(), ctx.deadline());
+        assert_eq!(child.remaining_timeout(), Some(Duration::ZERO));
+        assert_eq!(child.propagation_headers()[TIMEOUT_HEADER], "0");
+        assert_eq!(
+            child.run_until_cancelled(async { 1 }).await,
+            Err(CancelReason::DeadlineExceeded)
+        );
+    }
+    #[tokio::test]
+    async fn cancellation_reaches_inflight_forks() {
+        let ctx = Context::background();
+        let child = ctx.with_metadata("a", "b");
+        let work = tokio::spawn(async move {
+            child
+                .run_until_cancelled(std::future::pending::<()>())
+                .await
+        });
+        tokio::task::yield_now().await;
+        ctx.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), work)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(CancelReason::Canceled)
+        );
     }
 }
 

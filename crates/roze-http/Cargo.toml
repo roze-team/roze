@@ -22,6 +22,7 @@ matchit.workspace = true
 maud = { workspace = true, optional = true }
 percent-encoding.workspace = true
 roze-error = { path = "../roze-error" }
+roze-context = { path = "../roze-context" }
 roze-metrics = { path = "../roze-metrics" }
 roze-result = { path = "../roze-result" }
 roze-service = { path = "../roze-service" }

@@ -165,6 +165,50 @@ fn config_path() -> std::path::PathBuf {
     } else { "" })
 }
 
+pub(super) const PROBES: [(&str, &str); 3] = [
+    ("/healthz", "health"),
+    ("/readyz", "readiness"),
+    ("/startupz", "startup"),
+];
+
+fn append_probe_routes(out: &mut String, spec: &ApiSpec) {
+    for (path, handler) in PROBES {
+        let prefixed = full_route_path(spec, path);
+        out.push_str(&format!("        .route(\"{path}\", get({handler}))\n"));
+        if prefixed != path {
+            let alias = roze_http_route_path(&prefixed);
+            out.push_str(&format!("        .route(\"{alias}\", get({handler}))\n"));
+        }
+    }
+}
+
+const PROBE_HANDLERS: &str = r#"type ProbeResponse = (roze_http::http::StatusCode, ApiResponse<roze_health::ProbeReport>);
+
+fn probe_response(report: roze_health::ProbeReport) -> ProbeResponse {
+    use roze_http::http::StatusCode;
+    use roze_health::ProbeKind;
+    let passed = match report.probe {
+        ProbeKind::Liveness => report.alive,
+        ProbeKind::Readiness | ProbeKind::Startup => report.ready,
+    };
+    let status = if passed { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, ApiResponse::ok(report))
+}
+
+async fn health(State(ctx): State<ServiceContext>) -> ProbeResponse {
+    probe_response(ctx.health.liveness_report().await.probe(roze_health::ProbeKind::Liveness))
+}
+
+async fn readiness(State(ctx): State<ServiceContext>) -> ProbeResponse {
+    probe_response(ctx.health.readiness_report().await.probe(roze_health::ProbeKind::Readiness))
+}
+
+async fn startup(State(ctx): State<ServiceContext>) -> ProbeResponse {
+    probe_response(ctx.health.startup_report().await.probe(roze_health::ProbeKind::Startup))
+}
+
+"#;
+
 #[cfg(test)]
 pub fn render_handlers(spec: &ApiSpec) -> String {
     let mut out = String::from("#![allow(unused_imports)]\n\n");
@@ -173,18 +217,7 @@ pub fn render_handlers(spec: &ApiSpec) -> String {
     );
     out.push_str("pub fn router(ctx: ServiceContext) -> Router {\n");
     out.push_str("    Router::new()\n");
-    out.push_str(&format!(
-        "        .route(\"{}\", get(health))\n",
-        roze_http_route_path(&full_route_path(spec, "/healthz"))
-    ));
-    out.push_str(&format!(
-        "        .route(\"{}\", get(readiness))\n",
-        roze_http_route_path(&full_route_path(spec, "/readyz"))
-    ));
-    out.push_str(&format!(
-        "        .route(\"{}\", get(startup))\n",
-        roze_http_route_path(&full_route_path(spec, "/startupz"))
-    ));
+    append_probe_routes(&mut out, spec);
     out.push_str(&format!(
         "        .route(\"{}\", get(metrics))\n",
         roze_http_route_path(&full_route_path(spec, "/metrics"))
@@ -215,17 +248,7 @@ pub fn render_handlers(spec: &ApiSpec) -> String {
     out.push_str("        .with_state(ctx)\n");
     out.push_str("}\n\n");
 
-    out.push_str(
-        "async fn health(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.liveness_report().await.probe(roze_health::ProbeKind::Liveness)))\n}\n\n",
-    );
-
-    out.push_str(
-        "async fn readiness(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.readiness_report().await.probe(roze_health::ProbeKind::Readiness)))\n}\n\n",
-    );
-
-    out.push_str(
-        "async fn startup(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.startup_report().await.probe(roze_health::ProbeKind::Startup)))\n}\n\n",
-    );
+    out.push_str(PROBE_HANDLERS);
 
     out.push_str("async fn metrics() -> String {\n    roze_metrics::http_metrics()\n}\n\n");
 
@@ -339,18 +362,7 @@ pub fn render_route_mod(spec: &ApiSpec) -> String {
     out.push_str("];\n\n");
     out.push_str("pub fn router(ctx: ServiceContext) -> Router {\n");
     out.push_str("    let timeout = ctx\n        .config\n        .rest\n        .as_ref()\n        .filter(|rest| rest.middlewares.timeout)\n        .and(ctx.config.governance.timeout_ms);\n    let router = Router::new()\n");
-    out.push_str(&format!(
-        "        .route(\"{}\", get(health))\n",
-        roze_http_route_path(&full_route_path(spec, "/healthz"))
-    ));
-    out.push_str(&format!(
-        "        .route(\"{}\", get(readiness))\n",
-        roze_http_route_path(&full_route_path(spec, "/readyz"))
-    ));
-    out.push_str(&format!(
-        "        .route(\"{}\", get(startup))\n",
-        roze_http_route_path(&full_route_path(spec, "/startupz"))
-    ));
+    append_probe_routes(&mut out, spec);
     out.push_str(&format!(
         "        .route(\"{}\", get(metrics))\n",
         roze_http_route_path(&full_route_path(spec, "/metrics"))
@@ -383,15 +395,7 @@ pub fn render_route_mod(spec: &ApiSpec) -> String {
     out.push_str("    let router = match timeout {\n        Some(timeout_ms) => roze_middleware::apply_timeout(router, timeout_ms),\n        None => router,\n    };\n    router.with_state(ctx)\n");
     out.push_str("}\n\n");
 
-    out.push_str(
-        "async fn health(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.liveness_report().await.probe(roze_health::ProbeKind::Liveness)))\n}\n\n",
-    );
-    out.push_str(
-        "async fn readiness(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.readiness_report().await.probe(roze_health::ProbeKind::Readiness)))\n}\n\n",
-    );
-    out.push_str(
-        "async fn startup(State(ctx): State<ServiceContext>) -> Result<ApiResponse<roze_health::ProbeReport>, RozeError> {\n    Ok(ApiResponse::ok(ctx.health.startup_report().await.probe(roze_health::ProbeKind::Startup)))\n}\n\n",
-    );
+    out.push_str(PROBE_HANDLERS);
     out.push_str("async fn metrics() -> String {\n    roze_metrics::http_metrics()\n}\n\n");
     out.push_str(
         "async fn openapi_doc() -> Json<serde_json::Value> {\n    Json(openapi::document())\n}\n\n",
@@ -966,15 +970,18 @@ pub fn render_route_group_mods(spec: &ApiSpec) -> Vec<(String, String)> {
                     HttpMethod::Patch => "patch",
                     HttpMethod::Delete => "delete",
                 };
-                let signature = if route.signature {
-                    ".route_layer(roze_http::middleware::from_fn(roze_middleware::signature::verify_request))"
-                } else {
-                    ""
+                let mut bytes=route.server.as_ref().and_then(|s|s.max_bytes).unwrap_or_default();
+                let signature = match (route.signature,bytes) {
+                    (true,0)=>".route_layer(roze_http::middleware::from_fn(roze_middleware::signature::verify_request))".to_owned(),
+                    (true,limit)=>{
+                        bytes=0;
+                        format!(".route_layer(roze_http::middleware::from_fn(roze_middleware::signature::verify_limited::<{limit}>))")
+                    },
+                    _=>String::new(),
                 };
                 let mut policy=String::new();
                 if let Some(server)=&route.server {
                     let ms=server.timeout_ms.unwrap_or_default();
-                    let bytes=server.max_bytes.unwrap_or_default();
                     if ms!=0 || bytes!=0 {
                         policy=format!(".route_layer(roze_http::middleware::from_fn(roze_http::route_policy::enforce::<{ms}, {bytes}>))");
                     }
@@ -1520,7 +1527,11 @@ fn json_rules(
 ) {
     for field in fields {
         let key = field_wire_name(field);
-        if !field.wire_options.is_empty() {
+        if field.wire_options.split(',').any(|opt| {
+            matches!(opt, "inherit" | "string")
+                || opt.starts_with("optional=")
+                || opt.starts_with("range=")
+        }) {
             rules.push(format!("(&{path:?}, {key:?}, {:?})", field.wire_options));
         }
         if let Some(ty) = find_type(spec, &field.ty) {
@@ -1644,9 +1655,6 @@ fn render_route_handler(spec: &ApiSpec, route: &crate::parser::RestRoute) -> Str
         params = params.join(", "),
         response_type = response_type
     ));
-    if let Some(ms) = route.server.as_ref().and_then(|s| s.timeout_ms) {
-        out.push_str(&format!("    let budget = std::time::Duration::from_millis({ms});\n    let request_ctx = request_ctx.with_timeout(request_ctx.remaining_timeout().map_or(budget, |left| left.min(budget)));\n"));
-    }
     if let Some(key) = route.transition() {
         out.push_str(&format!("    let request_ctx = authorize_with_previous(&headers, &ctx, &request_ctx, Some({key:?}))?;\n"));
     } else if uses_auth {

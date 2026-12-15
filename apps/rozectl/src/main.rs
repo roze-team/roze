@@ -7869,6 +7869,22 @@ type (
             .any(|issue| issue.detail.contains("response representation changed")));
     }
     #[test]
+    fn signed_request_limits_survive_format_and_use_one_body_reader() {
+        let spec = parser::parse_api("@server (\n signature: true\n timeout: 2s\n maxBytes: 4096\n)\nservice orders {\n @handler create\n post /orders\n}\n").unwrap();
+        let formatted = parser::parse_api(&format_api_spec(&spec)).unwrap();
+        let routes = generator::rest::render_route_group_mods(&formatted);
+        let output = routes
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<String>();
+        assert_eq!(
+            output.matches("signature::verify_limited::<4096>").count(),
+            1
+        );
+        assert!(output.contains("route_policy::enforce::<2000, 0>"));
+    }
+
+    #[test]
     fn api_signing_keeps_group_scope_through_format_and_generation() {
         let source = r#"
 @server (

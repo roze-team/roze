@@ -381,6 +381,21 @@ pub trait Publisher: Send + Sync + 'static {
     async fn publish(&self, message: Message) -> anyhow::Result<()>;
 }
 
+/// Limits concurrent sends and returns each outcome in input order.
+/// Delivery order is not guaranteed with concurrency greater than one.
+pub async fn publish_batch<P: Publisher + ?Sized>(
+    publisher: &P,
+    messages: Vec<Message>,
+    max_in_flight: std::num::NonZeroUsize,
+) -> Vec<anyhow::Result<()>> {
+    use futures_util::{stream, StreamExt};
+    stream::iter(messages)
+        .map(|message| publisher.publish(message))
+        .buffered(max_in_flight.get())
+        .collect()
+        .await
+}
+
 #[async_trait]
 pub trait Subscriber: Send + Sync + 'static {
     async fn subscribe(&self, topic: &str) -> anyhow::Result<broadcast::Receiver<Delivery>>;
@@ -937,6 +952,32 @@ fn delivery_delay(message: &Message) -> Option<Duration> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn batch_preserves_outcomes_and_limits_concurrency() {
+        struct Probe(AtomicUsize);
+        #[async_trait]
+        impl Publisher for Probe {
+            async fn publish(&self, message: Message) -> anyhow::Result<()> {
+                assert!(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2);
+                tokio::task::yield_now().await;
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::ensure!(message.topic != "bad", "rejected");
+                Ok(())
+            }
+        }
+        let messages = ["a", "bad", "c"].map(|topic| Message::new(topic, serde_json::Value::Null));
+        let results = publish_batch(
+            &Probe(AtomicUsize::new(0)),
+            messages.into(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
 
     fn test_delivery(topic: &str) -> Delivery {
         let action: DeliveryAction = Arc::new(|| Box::pin(async { Ok(()) }));

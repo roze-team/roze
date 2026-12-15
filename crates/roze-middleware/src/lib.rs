@@ -521,13 +521,7 @@ async fn enforce_http_timeout(
     request: roze_http::IncomingRequest,
     next: roze_http::middleware::Next,
 ) -> roze_http::HttpResponse {
-    match tokio::time::timeout(timeout, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => roze_http::IntoResponse::into_response((
-            roze_http::http::StatusCode::GATEWAY_TIMEOUT,
-            "request timeout",
-        )),
-    }
+    roze_http::route_policy::within_budget(request, next, timeout).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -825,7 +819,7 @@ pub fn begin_route(
         }
     }
     let request_ctx = match policy.timeout {
-        Some(timeout) => request_ctx.with_timeout(timeout),
+        Some(timeout) => request_ctx.with_timeout_limit(timeout),
         None => request_ctx,
     };
     let request_id = request_ctx.request_id();

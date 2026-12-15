@@ -46,6 +46,8 @@ roze-rpc = { path = "../roze-rpc" }
 roze-trace = { path = "../roze-trace" }
 
 [dev-dependencies]
+tokio = {workspace=true,features=["test-util"]}
+async-trait.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 prost-types = "0.14"
 protox = "0.10"

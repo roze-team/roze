@@ -117,13 +117,21 @@ impl ReplayStore {
 
 /// Verifies a request using the verifier installed as a router extension.
 pub async fn verify_request(request: IncomingRequest, next: Next) -> HttpResponse {
-    match verify(request).await {
+    verify_limited::<0>(request, next).await
+}
+
+/// Apply the smaller limit while hashing the same bytes passed to the handler.
+pub async fn verify_limited<const LIMIT: usize>(
+    request: IncomingRequest,
+    next: Next,
+) -> HttpResponse {
+    match verify(request, LIMIT).await {
         Ok(request) => next.run(request).await,
         Err(error) => error.into_response(),
     }
 }
 
-async fn verify(request: IncomingRequest) -> Result<IncomingRequest, RozeError> {
+async fn verify(request: IncomingRequest, limit: usize) -> Result<IncomingRequest, RozeError> {
     let verifier = request
         .extensions()
         .get::<SignatureVerifier>()
@@ -156,7 +164,12 @@ async fn verify(request: IncomingRequest) -> Result<IncomingRequest, RozeError> 
     let signature = URL_SAFE_NO_PAD
         .decode(signature)
         .map_err(|_| RozeError::Unauthorized)?;
-    let bytes = body::to_bytes(body, verifier.body_limit)
+    let limit = if limit == 0 {
+        verifier.body_limit
+    } else {
+        limit.min(verifier.body_limit)
+    };
+    let bytes = body::to_bytes(body, limit)
         .await
         .map_err(|error| match error {
             BodyError::LengthLimitExceeded { .. } => RozeError::fallback_response(

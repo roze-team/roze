@@ -40,6 +40,7 @@ use tokio::{
     sync::Mutex,
 };
 
+mod discovery;
 mod grpc;
 mod grpc_discovery;
 mod grpc_template;
@@ -93,6 +94,7 @@ struct GatewayRuntime {
     retry_budgets: Arc<RetryBudgetRegistry>,
     registry: Option<Arc<dyn Registry>>,
     registry_cursors: Arc<StdMutex<HashMap<String, u64>>>,
+    discovery: HashMap<String, discovery::Discovery>,
     outlier_states: Arc<Mutex<HashMap<String, OutlierState>>>,
     health_states: Arc<Mutex<HashMap<String, HealthState>>>,
     health_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -681,6 +683,12 @@ fn build_gateway_runtime(
             &rate_limiter_config,
         )?),
     };
+    let discovery = config
+        .services
+        .iter()
+        .filter(|s| s.registry_snapshot_ttl_ms.is_some())
+        .map(|s| (s.name.clone(), discovery::Discovery::default()))
+        .collect();
     let services = config
         .services
         .into_iter()
@@ -718,6 +726,7 @@ fn build_gateway_runtime(
             .map(|runtime| runtime.retry_budgets.clone())
             .unwrap_or_else(|| Arc::new(RetryBudgetRegistry::default())),
         registry,
+        discovery,
         registry_cursors: previous
             .map(|runtime| runtime.registry_cursors.clone())
             .unwrap_or_else(|| Arc::new(StdMutex::new(HashMap::new()))),
@@ -1733,6 +1742,22 @@ impl GatewayRuntime {
         }))
     }
 
+    async fn discover_instances(
+        &self,
+        service: &GatewayService,
+        registry: &Arc<dyn Registry>,
+        name: &str,
+    ) -> anyhow::Result<Arc<[ServiceInstance]>> {
+        if let (Some(cache), Some(ms)) = (
+            self.discovery.get(&service.name),
+            service.registry_snapshot_ttl_ms,
+        ) {
+            cache.read(registry, name, Duration::from_millis(ms)).await
+        } else {
+            Ok(registry.discover(name).await?.into())
+        }
+    }
+
     async fn resolve_upstream(
         &self,
         service: &GatewayService,
@@ -1755,18 +1780,19 @@ impl GatewayRuntime {
             if timeout.is_zero() {
                 return Err(UpstreamError::Timeout);
             }
-            let instances = tokio::time::timeout(timeout, registry.discover(name))
-                .await
-                .map_err(|_| UpstreamError::Timeout)?
-                .map_err(|error| {
-                    UpstreamError::Unavailable(format!(
-                        "failed to discover gateway service '{name}': {error}"
-                    ))
-                })?;
+            let instances =
+                tokio::time::timeout(timeout, self.discover_instances(service, registry, name))
+                    .await
+                    .map_err(|_| UpstreamError::Timeout)?
+                    .map_err(|error| {
+                        UpstreamError::Unavailable(format!(
+                            "failed to discover gateway service '{name}': {error}"
+                        ))
+                    })?;
             let mut tags = service.instance_tags.clone();
             tags.extend(route_tags.clone());
             let candidates = self
-                .available_instances(name, instances, &tags, service.health_check.is_some())
+                .available_instances(name, &instances, &tags, service.health_check.is_some())
                 .await;
             let selection_key = format!("{name}:{tags:?}");
             let cursor = {
@@ -1808,13 +1834,13 @@ impl GatewayRuntime {
         Ok(target)
     }
 
-    async fn available_instances(
+    async fn available_instances<'a>(
         &self,
         service_name: &str,
-        instances: Vec<ServiceInstance>,
+        instances: &'a [ServiceInstance],
         required_tags: &BTreeMap<String, String>,
         health_check_enabled: bool,
-    ) -> Vec<ServiceInstance> {
+    ) -> Vec<&'a ServiceInstance> {
         let mut available = Vec::with_capacity(instances.len());
         for instance in instances {
             if !required_tags
@@ -1931,9 +1957,15 @@ impl GatewayRuntime {
                 return;
             };
             let name = registry_name.unwrap_or(&service.name);
-            match registry.discover(name).await {
-                Ok(instances) => instances
-                    .into_iter()
+            match tokio::time::timeout(
+                Duration::from_millis(config.timeout_ms.max(1)),
+                self.discover_instances(service, registry, name),
+            )
+            .await
+            {
+                Err(_) => return,
+                Ok(Ok(instances)) => instances
+                    .iter()
                     .map(|instance| {
                         (
                             upstream_instance_key(name, &instance.addr),
@@ -1941,7 +1973,7 @@ impl GatewayRuntime {
                         )
                     })
                     .collect(),
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::warn!(
                         event = "gateway.health_discovery_failed",
                         service = %service.name,
@@ -2184,6 +2216,16 @@ pub fn validate_gateway_config(config: &GatewayConfig) -> anyhow::Result<()> {
             "gateway service '{}' has neither upstream nor registry_name",
             service.name
         );
+        if let Some(ttl) = service.registry_snapshot_ttl_ms {
+            anyhow::ensure!(
+                (100..=300_000).contains(&ttl)
+                    && service
+                        .registry_name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty()),
+                "registry_snapshot_ttl_ms requires registry_name and 100..=300000 ms"
+            );
+        }
         if let Some(outlier) = service.outlier {
             anyhow::ensure!(
                 outlier.failure_threshold > 0 && outlier.ejection_ms > 0,
@@ -2638,11 +2680,7 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
 }
 
 fn gateway_context(context: Context, timeout: Duration) -> Context {
-    match (context.deadline(), context.remaining_timeout()) {
-        (Some(_), None) => context,
-        (Some(_), Some(remaining)) => context.with_timeout(remaining.min(timeout)),
-        (None, _) => context.with_timeout(timeout),
-    }
+    context.with_timeout_limit(timeout)
 }
 
 fn retry_context_exhausted(context: &Context, delay: Duration) -> bool {
@@ -3210,7 +3248,10 @@ fn upstream_instance_key(service: &str, upstream: &str) -> String {
     format!("{service}@{}", normalize_upstream_base(upstream))
 }
 
-fn pick_weighted_instance(instances: &[ServiceInstance], cursor: u64) -> Option<&ServiceInstance> {
+fn pick_weighted_instance<'a>(
+    instances: &[&'a ServiceInstance],
+    cursor: u64,
+) -> Option<&'a ServiceInstance> {
     const MAX_EFFECTIVE_WEIGHT: u64 = 10_000;
     let total = instances
         .iter()
@@ -3227,7 +3268,7 @@ fn pick_weighted_instance(instances: &[ServiceInstance], cursor: u64) -> Option<
         }
         point -= weight;
     }
-    instances.last()
+    instances.last().copied()
 }
 
 fn connection_options(headers: &http::HeaderMap) -> std::collections::HashSet<http::HeaderName> {
@@ -3317,6 +3358,7 @@ mod tests {
                 name: "catalog".to_string(),
                 upstream,
                 registry_name: None,
+                registry_snapshot_ttl_ms: None,
                 instance_tags: BTreeMap::new(),
                 timeout_ms: None,
                 stream_idle_timeout_ms: None,
@@ -4186,7 +4228,7 @@ mod tests {
         low.weight = 1;
         let mut high = ServiceInstance::new("catalog", "127.0.0.1:2");
         high.weight = 3;
-        let instances = vec![low, high];
+        let instances = vec![&low, &high];
         let selected = (0..4)
             .map(|cursor| {
                 pick_weighted_instance(&instances, cursor)

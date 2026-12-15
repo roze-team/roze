@@ -409,6 +409,9 @@ pub struct GatewayService {
     pub upstream: String,
     #[serde(default)]
     pub registry_name: Option<String>,
+    /// Opt-in upper bound on the age of the last successful discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_snapshot_ttl_ms: Option<u64>,
     #[serde(default)]
     pub instance_tags: BTreeMap<String, String>,
     #[serde(default)]

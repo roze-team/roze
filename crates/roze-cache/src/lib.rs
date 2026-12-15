@@ -5,6 +5,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "layered")]
+mod layered;
+#[cfg(feature = "layered")]
+pub use layered::LayeredCache;
+
 pub use roze_config::CacheConfig;
 use roze_redis::{namespace_key, NamespacedRedisClient, RedisClient};
 use roze_singleflight::SingleFlightGroup;
@@ -177,12 +182,9 @@ impl RedisCache {
     }
 
     pub async fn invalidate(&self, plan: &InvalidationPlan) -> anyhow::Result<usize> {
-        let mut invalidated = 0;
-        for key in plan.keys() {
-            self.del(key).await?;
-            invalidated += 1;
-        }
-        Ok(invalidated)
+        let keys = plan.keys().collect::<Vec<_>>();
+        self.client.del_many(&keys).await?;
+        Ok(keys.len())
     }
 
     pub async fn get_or_load_consistent_option<T, F, Fut>(
@@ -196,10 +198,9 @@ impl RedisCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
     {
-        let now_millis = current_millis();
         let cached = self.client.get_json::<ConsistencyEnvelope<T>>(key).await?;
         if let Some(envelope) = cached.as_ref() {
-            if envelope.is_fresh(now_millis) {
+            if envelope.is_fresh(current_millis()) {
                 return Ok(CacheRead {
                     value: envelope.value.clone(),
                     freshness: CacheFreshness::Fresh,
@@ -220,8 +221,7 @@ impl RedisCache {
                         };
                         let envelope = ConsistencyEnvelope {
                             value: value.clone(),
-                            fresh_until_millis: now_millis
-                                .saturating_add(fresh_ttl.as_millis() as u64),
+                            fresh_until_millis: fresh_deadline(fresh_ttl),
                         };
                         let hard_ttl = fresh_ttl.saturating_add(policy.stale_ttl);
                         self.client
@@ -240,9 +240,6 @@ impl RedisCache {
                     Err(error) => Err(error.to_string()),
                 }
             })
-            .await;
-        self.flights
-            .reset(namespace_key(&self.config.namespace, key))
             .await;
         result.map_err(anyhow::Error::msg)
     }
@@ -275,17 +272,10 @@ impl RedisCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
     {
-        if let Some(envelope) = self.get_envelope::<T>(key).await? {
-            return Ok(match envelope {
-                CachedEnvelope::Value(value) => Some(value),
-                CachedEnvelope::Missing => None,
-            });
-        }
-
-        let cache_key = namespace_key(&self.config.namespace, key);
+        let cache_key = format!("option:{}:{}", std::any::type_name::<T>(), self.key(key));
         let result = self
             .flights
-            .do_call(cache_key.clone(), || async {
+            .do_call(cache_key, || async {
                 if let Some(envelope) = self
                     .get_envelope::<T>(key)
                     .await
@@ -323,7 +313,6 @@ impl RedisCache {
                 }
             })
             .await;
-        self.flights.reset(&cache_key).await;
         let result = result.map_err(anyhow::Error::msg)?;
 
         Ok(result)
@@ -385,6 +374,10 @@ fn default_negative_ttl(ttl: Duration) -> Duration {
     }
 }
 
+fn fresh_deadline(ttl: Duration) -> u64 {
+    current_millis().saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn current_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -426,6 +419,13 @@ mod tests {
             .model("account", "id", 1)
             .key("custom:v1:all");
         assert_eq!(plan.keys().count(), 2);
+    }
+
+    #[test]
+    fn freshness_starts_at_publication() {
+        let loaded_at = current_millis();
+        assert!(fresh_deadline(Duration::from_secs(1)) >= loaded_at + 1000);
+        assert_eq!(fresh_deadline(Duration::MAX), u64::MAX);
     }
 
     #[test]

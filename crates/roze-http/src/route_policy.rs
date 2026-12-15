@@ -3,7 +3,59 @@ use crate::{body, middleware::Next, HttpResponse, IncomingRequest, IntoResponse}
 use futures_util::{Stream, StreamExt};
 use http::{header, StatusCode};
 use http_body_util::{BodyExt, StreamBody};
+use roze_context::{CancelReason, Context};
 use std::time::Duration;
+
+struct CancelOnDrop(Option<Context>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            if !ctx.cancelled() {
+                ctx.cancel();
+            }
+        }
+    }
+}
+
+/// Install the deadline before reading the request. A dropped handler wakes
+/// downstream operations; streaming response bodies own their own lifetime.
+pub async fn within_budget(
+    mut request: IncomingRequest,
+    next: Next,
+    limit: Duration,
+) -> HttpResponse {
+    let ctx = request
+        .extensions()
+        .get::<Context>()
+        .cloned()
+        .unwrap_or_else(Context::background)
+        .with_timeout_limit(limit);
+    request.extensions_mut().insert(ctx.clone());
+    run_guarded(ctx, next.run(request)).await
+}
+
+async fn run_guarded(
+    ctx: Context,
+    run: impl std::future::Future<Output = HttpResponse>,
+) -> HttpResponse {
+    let mut guard = CancelOnDrop(Some(ctx.clone()));
+    let result = ctx.run_until_cancelled(run).await;
+    guard.0 = None;
+    match result {
+        Ok(response) => response,
+        Err(reason) => {
+            if !ctx.cancelled() {
+                ctx.cancel_with_reason(reason);
+            }
+            match reason {
+                CancelReason::DeadlineExceeded => {
+                    (StatusCode::GATEWAY_TIMEOUT, "request timeout").into_response()
+                }
+                CancelReason::Canceled => StatusCode::REQUEST_TIMEOUT.into_response(),
+            }
+        }
+    }
+}
 
 /// Both zero values mean "leave the existing policy alone". Limit the whole
 /// request before signature verification, including bodies with no Content-Length.
@@ -11,6 +63,19 @@ pub async fn enforce<const MS: u64, const BYTES: usize>(
     request: IncomingRequest,
     next: Next,
 ) -> HttpResponse {
+    let mut request = request;
+    let ctx = if MS > 0 {
+        let ctx = request
+            .extensions()
+            .get::<Context>()
+            .cloned()
+            .unwrap_or_else(Context::background)
+            .with_timeout_limit(Duration::from_millis(MS));
+        request.extensions_mut().insert(ctx.clone());
+        Some(ctx)
+    } else {
+        None
+    };
     let run = async move {
         if BYTES == 0 {
             return next.run(request).await;
@@ -27,12 +92,9 @@ pub async fn enforce<const MS: u64, const BYTES: usize>(
             Err(_) => StatusCode::BAD_REQUEST.into_response(),
         }
     };
-    if MS == 0 {
-        run.await
-    } else {
-        tokio::time::timeout(Duration::from_millis(MS), run)
-            .await
-            .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response())
+    match ctx {
+        Some(ctx) => run_guarded(ctx, run).await,
+        None => run.await,
     }
 }
 
@@ -83,10 +145,18 @@ mod tests {
                 .route_layer(from_fn(enforce::<10, 3>)),
         );
         for (value, status) in [("abcd", 413), ("abc", 504)] {
-            let request = http::Request::post("/").body(body::full(value)).unwrap();
+            let ctx = Context::background();
+            let request = http::Request::post("/")
+                .extension(ctx.clone())
+                .body(body::full(value))
+                .unwrap();
             assert_eq!(
                 router.clone().oneshot(request).await.unwrap().status(),
                 status
+            );
+            assert_eq!(
+                ctx.cancel_reason(),
+                (status == 504).then_some(CancelReason::DeadlineExceeded)
             );
         }
     }

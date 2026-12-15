@@ -4,7 +4,11 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+layered = ["dep:roze-local-cache"]
+
 [dependencies]
+roze-local-cache = { path = "../roze-local-cache", optional = true }
 anyhow.workspace = true
 roze-config = { path = "../roze-config" }
 roze-redis = { path = "../roze-redis" }

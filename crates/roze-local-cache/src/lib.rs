@@ -90,7 +90,9 @@ impl LocalCacheBuilder {
         K: Eq + Hash + Clone + Send + Sync + 'static,
         V: Clone + Send + Sync + 'static,
     {
-        let mut builder = Cache::builder().max_capacity(self.max_capacity);
+        let mut builder = Cache::builder()
+            .max_capacity(self.max_capacity)
+            .expire_after(EntryExpiry);
         if let Some(ttl) = self.time_to_idle {
             builder = builder.time_to_idle(ttl);
         }
@@ -111,21 +113,25 @@ impl Default for LocalCacheBuilder {
 #[derive(Debug, Clone)]
 struct CacheEntry<V> {
     value: V,
-    expires_at: Option<Instant>,
+    ttl: Option<Duration>,
 }
 
-impl<V> CacheEntry<V> {
-    fn new(value: V, ttl: Option<Duration>) -> Self {
-        Self {
-            value,
-            expires_at: ttl.map(|ttl| Instant::now() + ttl),
-        }
+// Let Moka expire the observed entry atomically with respect to replacements.
+struct EntryExpiry;
+
+impl<K, V> moka::Expiry<K, CacheEntry<V>> for EntryExpiry {
+    fn expire_after_create(&self, _: &K, entry: &CacheEntry<V>, _: Instant) -> Option<Duration> {
+        entry.ttl
     }
 
-    fn is_expired(&self) -> bool {
-        self.expires_at
-            .map(|expires_at| Instant::now() >= expires_at)
-            .unwrap_or(false)
+    fn expire_after_update(
+        &self,
+        _: &K,
+        entry: &CacheEntry<V>,
+        _: Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        entry.ttl
     }
 }
 
@@ -162,25 +168,16 @@ where
     }
 
     pub async fn insert_with_ttl(&self, key: K, value: V, ttl: Option<Duration>) -> Option<V> {
-        let previous = self
-            .entries
-            .get(&key)
-            .await
-            .filter(|entry| !entry.is_expired())
-            .map(|entry| entry.value);
-        self.entries.insert(key, CacheEntry::new(value, ttl)).await;
+        let previous = self.entries.get(&key).await.map(|entry| entry.value);
+        self.entries.insert(key, CacheEntry { value, ttl }).await;
         self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         previous
     }
 
     pub async fn get(&self, key: &K) -> Option<V> {
         if let Some(entry) = self.entries.get(key).await {
-            if entry.is_expired() {
-                self.entries.invalidate(key).await;
-            } else {
-                self.counters.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.value);
-            }
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(entry.value);
         }
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
         None
@@ -191,13 +188,7 @@ where
     }
 
     pub async fn remove(&self, key: &K) -> Option<V> {
-        let previous = self
-            .entries
-            .get(key)
-            .await
-            .filter(|entry| !entry.is_expired())
-            .map(|entry| entry.value);
-        self.entries.invalidate(key).await;
+        let previous = self.entries.remove(key).await.map(|entry| entry.value);
         if previous.is_some() {
             self.counters.removals.fetch_add(1, Ordering::Relaxed);
         }
@@ -210,8 +201,8 @@ where
     }
 
     pub async fn len(&self) -> usize {
-        self.prune_expired().await;
-        self.entries.entry_count() as usize
+        self.entries.run_pending_tasks().await;
+        self.entries.iter().count()
     }
 
     pub async fn is_empty(&self) -> bool {
@@ -231,25 +222,34 @@ where
             return value;
         }
 
-        let value = factory().await;
-        let _ = self.insert(key, value.clone()).await;
-        value
-    }
-
-    async fn prune_expired(&self) {
-        let expired = self
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let (key, value) = entry;
-                value.is_expired().then_some(key)
+        self.entries
+            .get_with(key, async {
+                let value = factory().await;
+                self.counters.inserts.fetch_add(1, Ordering::Relaxed);
+                CacheEntry {
+                    value,
+                    ttl: self.default_ttl,
+                }
             })
-            .collect::<Vec<_>>();
-        for key in expired {
-            self.entries.invalidate(key.as_ref()).await;
-        }
-        self.entries.run_pending_tasks().await;
+            .await
+            .value
     }
+}
+
+#[tokio::test]
+async fn cold_reads_share_one_factory() {
+    let cache = LocalCache::<u64, u64>::new();
+    let calls = AtomicU64::new(0);
+    let read = || {
+        cache.get_or_insert_with(7, || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            42
+        })
+    };
+    assert_eq!(tokio::join!(read(), read(), read()), (42, 42, 42));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats().inserts, 1);
 }
 
 impl<K, V> Default for LocalCache<K, V>
@@ -273,6 +273,21 @@ mod tests {
         assert!(!cache.is_empty().await);
         assert_eq!(cache.get(&"key").await, Some("value"));
         tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(cache.get(&"key").await, None);
+        assert!(cache.is_empty().await);
+    }
+
+    #[tokio::test]
+    async fn replacement_owns_its_expiry() {
+        let cache = LocalCache::with_ttl(Duration::from_millis(15));
+        cache.insert("key", "old").await;
+        cache.insert_with_ttl("key", "fresh", None).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(cache.len().await, 1);
+        assert_eq!(cache.get(&"key").await, Some("fresh"));
+        cache
+            .insert_with_ttl("key", "expired", Some(Duration::ZERO))
+            .await;
         assert_eq!(cache.get(&"key").await, None);
         assert!(cache.is_empty().await);
     }

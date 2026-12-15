@@ -58,9 +58,7 @@ impl BloomFilter {
                 cmd.arg(1);
             }
         }
-        let values: Vec<i64> = cmd
-            .query_async(&mut self.client.client.connection().await?)
-            .await?;
+        let values: Vec<i64> = self.client.query(&cmd).await?;
         anyhow::ensure!(
             values.len() == self.hashes as usize,
             "invalid BITFIELD result"

@@ -87,6 +87,20 @@ Etcd registry 的 `registry.user` / `registry.pass` 启用用户认证；
 并发执行依赖检查，`/startupz` 只反映 startup/draining 阶段；运行期间依赖失联
 会立即使 readiness 失败，但不会把进程 liveness 误报为失败。
 
+生成的 REST 服务始终在根路径提供上述三个 GET 探针，供 Kubernetes 使用。
+配置服务前缀时，同时保留带前缀的探针地址。存活探针按 `alive` 判定，
+就绪和启动探针按 `ready` 判定。通过时返回 HTTP 200，失败时返回 HTTP 503，
+两种响应均保留原有的探针报告。更新已有服务时，请检查自定义鉴权配置中
+是否允许 Kubernetes 访问这三个根路径，并确保业务路由未占用这些地址。
+
+## 缓存并发与过期
+
+`SingleFlightGroup::do_call` 只合并同一个键尚未完成的调用。成功或失败后，
+下一次调用会重新加载。加载任务取消时，等待者会重新竞争加载权。
+`reset` 可主动分离当前任务，已加入该任务的调用仍可取得其结果。
+需要跨请求复用数据时使用缓存。每次更新本地缓存都会替换该条目的过期策略。
+Redis 一致性缓存从回源成功后开始计算正常值和空值的新鲜期。
+
 ## Kubernetes EndpointSlice 发现
 
 集群内的 RPC 客户端可使用 `target: k8s://orders/order-rpc:8080`。省略端口时，

@@ -5,4 +5,5 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+tokio.workspace = true
 roze-trace = { path = "../roze-trace" }

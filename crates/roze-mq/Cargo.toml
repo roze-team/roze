@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true

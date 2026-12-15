@@ -1,13 +1,20 @@
 use std::{sync::Arc, time::Duration};
 
-use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
+use tokio::sync::OnceCell;
 
 pub use redis;
 
 #[derive(Clone)]
 pub struct RedisClient {
     backend: RedisBackend,
+    shared: Arc<OnceCell<Shared>>,
+}
+
+#[derive(Clone)]
+enum Shared {
+    Standalone(redis::aio::ConnectionManager),
+    Cluster(redis::cluster_async::ClusterConnection),
 }
 
 #[derive(Clone)]
@@ -76,6 +83,7 @@ impl RedisClient {
     pub fn open(url: impl AsRef<str>) -> anyhow::Result<Self> {
         Ok(Self {
             backend: RedisBackend::Standalone(Arc::new(redis::Client::open(url.as_ref())?)),
+            shared: Arc::default(),
         })
     }
 
@@ -92,6 +100,7 @@ impl RedisClient {
         );
         Ok(Self {
             backend: RedisBackend::Cluster(Arc::new(redis::cluster::ClusterClient::new(nodes)?)),
+            shared: Arc::default(),
         })
     }
 
@@ -112,6 +121,28 @@ impl RedisClient {
         }
     }
 
+    async fn shared(&self) -> redis::RedisResult<Shared> {
+        self.shared
+            .get_or_try_init(|| async {
+                Ok(match &self.backend {
+                    RedisBackend::Standalone(client) => Shared::Standalone(
+                        redis::aio::ConnectionManager::new_with_config(
+                            (**client).clone(),
+                            redis::aio::ConnectionManagerConfig::new().set_number_of_retries(0),
+                        )
+                        .await?,
+                    ),
+                    RedisBackend::Cluster(client) => {
+                        Shared::Cluster(client.get_async_connection().await?)
+                    }
+                })
+            })
+            .await
+            .cloned()
+    }
+
+    /// Dedicated connection for transactions, blocking commands and callers
+    /// that change session state. Namespaced operations share a connection.
     pub async fn connection(&self) -> anyhow::Result<RedisConnection> {
         Ok(match &self.backend {
             RedisBackend::Standalone(client) => {
@@ -141,6 +172,80 @@ mod bloom;
 pub use bloom::BloomFilter;
 
 impl NamespacedRedisClient {
+    async fn query<T: redis::FromRedisValue>(&self, cmd: &redis::Cmd) -> redis::RedisResult<T> {
+        match self.client.shared().await? {
+            Shared::Standalone(mut conn) => cmd.query_async(&mut conn).await,
+            Shared::Cluster(mut conn) => cmd.query_async(&mut conn).await,
+        }
+    }
+
+    pub async fn get_json_with_context<T: DeserializeOwned>(
+        &self,
+        ctx: &roze_context::Context,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
+        ctx.run_until_cancelled(self.get_json(key))
+            .await
+            .map_err(|e| anyhow::anyhow!("Redis read interrupted: {e:?}"))?
+    }
+
+    /// Pipeline individual commands so keys in different cluster slots remain valid.
+    /// Like a sequence of DELs, this operation is not atomic across keys.
+    pub async fn del_many(&self, keys: &[&str]) -> anyhow::Result<()> {
+        for chunk in keys.chunks(128) {
+            let mut pipe = redis::pipe();
+            for key in chunk {
+                pipe.cmd("DEL").arg(self.key(key)).ignore();
+            }
+            match self.client.shared().await? {
+                Shared::Standalone(mut conn) => pipe.query_async::<()>(&mut conn).await?,
+                Shared::Cluster(mut conn) => {
+                    // The keys may live on different cluster nodes.
+                    for key in chunk {
+                        redis::cmd("DEL")
+                            .arg(self.key(key))
+                            .query_async::<()>(&mut conn)
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return results in input order, preserving misses and duplicate keys.
+    pub async fn get_many_json<T: DeserializeOwned>(
+        &self,
+        keys: &[&str],
+    ) -> anyhow::Result<Vec<Option<T>>> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(128) {
+            let mut pipe = redis::pipe();
+            for key in chunk {
+                pipe.cmd("GET").arg(self.key(key));
+            }
+            let data: Vec<Option<Vec<u8>>> = match self.client.shared().await? {
+                Shared::Standalone(mut conn) => pipe.query_async(&mut conn).await?,
+                Shared::Cluster(mut conn) => {
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    for key in chunk {
+                        rows.push(
+                            redis::cmd("GET")
+                                .arg(self.key(key))
+                                .query_async::<Option<Vec<u8>>>(&mut conn)
+                                .await?,
+                        );
+                    }
+                    rows
+                }
+            };
+            for row in data {
+                out.push(row.as_deref().map(serde_json::from_slice).transpose()?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns true only when a new member was inserted. Existing scores never change.
     pub async fn zadd_nx_float(
         &self,
@@ -149,13 +254,14 @@ impl NamespacedRedisClient {
         member: &[u8],
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(score.is_finite(), "score must be finite");
-        let mut conn = self.client.connection().await?;
-        Ok(redis::cmd("ZADD")
-            .arg(self.key(key))
-            .arg("NX")
-            .arg(score)
-            .arg(member)
-            .query_async::<bool>(&mut conn)
+        Ok(self
+            .query(
+                redis::cmd("ZADD")
+                    .arg(self.key(key))
+                    .arg("NX")
+                    .arg(score)
+                    .arg(member),
+            )
             .await?)
     }
 
@@ -167,27 +273,30 @@ impl NamespacedRedisClient {
     where
         T: DeserializeOwned,
     {
-        let mut conn = self.client.connection().await?;
-        let value: Option<String> = conn.get(self.key(key)).await?;
-        Ok(match value {
-            Some(value) => Some(serde_json::from_str(&value)?),
-            None => None,
-        })
+        let value: Option<Vec<u8>> = self.query(redis::cmd("GET").arg(self.key(key))).await?;
+        Ok(value.as_deref().map(serde_json::from_slice).transpose()?)
     }
 
     pub async fn set_json<T>(&self, key: &str, value: &T, ttl: Duration) -> anyhow::Result<()>
     where
         T: Serialize,
     {
-        let mut conn = self.client.connection().await?;
-        let payload = serde_json::to_string(value)?;
-        let _: () = conn.set_ex(self.key(key), payload, ttl.as_secs()).await?;
+        anyhow::ensure!(!ttl.is_zero(), "Redis expiry must be positive");
+        let ms = i64::try_from(ttl.as_millis().max(1))?;
+        let _: () = self
+            .query(
+                redis::cmd("SET")
+                    .arg(self.key(key))
+                    .arg(serde_json::to_vec(value)?)
+                    .arg("PX")
+                    .arg(ms),
+            )
+            .await?;
         Ok(())
     }
 
     pub async fn del(&self, key: &str) -> anyhow::Result<()> {
-        let mut conn = self.client.connection().await?;
-        let _: () = conn.del(self.key(key)).await?;
+        let _: () = self.query(redis::cmd("DEL").arg(self.key(key))).await?;
         Ok(())
     }
 
@@ -240,9 +349,14 @@ mod tests {
                 .get_json::<serde_json::Value>("dependency")
                 .await
                 .expect("read Redis value"),
-            Some(value)
+            Some(value.clone())
         );
-        client.del("dependency").await.expect("delete Redis value");
+        let rows = client
+            .get_many_json::<serde_json::Value>(&["dependency", "absent", "dependency"])
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![Some(value.clone()), None, Some(value)]);
+        client.del_many(&["dependency", "absent"]).await.unwrap();
         assert_eq!(
             client
                 .get_json::<serde_json::Value>("dependency")

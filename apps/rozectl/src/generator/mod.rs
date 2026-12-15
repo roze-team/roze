@@ -11845,6 +11845,11 @@ fn auth_public_routes_yaml(spec: &ApiSpec) -> String {
         .into_iter()
         .map(|path| rest::full_route_path(spec, path))
         .collect::<BTreeSet<_>>();
+    for (path, _) in rest::PROBES {
+        if !routes.contains(path) {
+            routes.insert(format!("GET {path}"));
+        }
+    }
     routes.extend(
         spec.rest_routes
             .iter()
@@ -15668,6 +15673,32 @@ roze-config.workspace = true
         assert!(server.contains("roze_rpc::rpc::run_method("));
 
         fs::remove_dir_all(root).expect("remove test output");
+    }
+
+    #[test]
+    fn probes_keep_root_and_prefixed_paths() {
+        let mut spec = parse_api("service probe-api {\n @handler ping\n get /ping\n}").unwrap();
+        for prefix in ["", "/api/v1"] {
+            spec.server.get_or_insert_with(Default::default).prefix = Some(prefix.to_owned());
+            let routes = rest::render_route_mod(&spec);
+            let public = auth_public_routes_yaml(&spec);
+            for (path, handler) in rest::PROBES {
+                assert_eq!(
+                    routes
+                        .matches(&format!(".route(\"{path}\", get({handler}))"))
+                        .count(),
+                    1
+                );
+                assert!(routes.contains(&format!(".route(\"{prefix}{path}\", get({handler}))")));
+                assert!(public.contains(&format!("\"{prefix}{path}\"")));
+                if !prefix.is_empty() {
+                    assert!(public.contains(&format!("\"GET {path}\"")));
+                }
+            }
+            assert!(routes.contains("ProbeKind::Liveness => report.alive"));
+            assert!(routes.contains("ProbeKind::Readiness | ProbeKind::Startup => report.ready"));
+            assert!(routes.contains("StatusCode::SERVICE_UNAVAILABLE"));
+        }
     }
 
     #[test]

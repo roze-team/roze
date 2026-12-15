@@ -1241,6 +1241,13 @@ where
         self.handle.inner.value.read().await.clone()
     }
 
+    /// Read the revision and its validated value under the same lock.
+    pub async fn versioned_config(&self) -> (u64, T) {
+        let inner = &self.handle.inner;
+        let value = inner.value.read().await;
+        (inner.version.load(Ordering::SeqCst), value.clone())
+    }
+
     pub async fn add_listener<F>(&self, listener: F)
     where
         F: Fn(&T) + Send + Sync + 'static,
@@ -1382,14 +1389,16 @@ async fn watch_loop<T>(
         };
         last_failed_hash = None;
 
-        let next_version = inner.version.fetch_add(1, Ordering::SeqCst) + 1;
-        let old_version = next_version - 1;
+        let old_version = inner.version.load(Ordering::SeqCst);
+        let next_version = old_version + 1;
         let old_hash = last_hash.clone();
         let diff = config_diff(&last_snapshot, &snapshot, options.format);
         let section_signatures = config_section_signatures(&snapshot, options.format);
 
         {
-            *inner.value.write().await = parsed.clone();
+            let mut current = inner.value.write().await;
+            *current = parsed.clone();
+            inner.version.store(next_version, Ordering::SeqCst);
             last_hash = snapshot_hash.clone();
             last_snapshot = snapshot.clone();
         }
@@ -2071,6 +2080,7 @@ mod tests {
             .await
             .unwrap();
             let worker = center.handle.watch.abort_handle();
+            assert_eq!(center.versioned_config().await.0, 0);
             let clone = center.clone();
             drop(center);
 
@@ -2088,6 +2098,8 @@ mod tests {
                         .unwrap(),
                     Some(2)
                 );
+                let (version, value) = clone.versioned_config().await;
+                assert_eq!((version, value.value), (1, 2));
             }
             assert!(!worker.is_finished());
 

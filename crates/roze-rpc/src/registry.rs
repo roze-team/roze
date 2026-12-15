@@ -540,7 +540,7 @@ impl Registry for EtcdRegistry {
             return Ok(instances);
         }
 
-        Ok(Vec::new())
+        anyhow::bail!("all etcd endpoints failed during discovery for {name}")
     }
 
     fn supports_watch(&self) -> bool {
@@ -553,35 +553,43 @@ impl Registry for EtcdRegistry {
         Box::pin(async move {
             let (tx, rx) = mpsc::unbounded_channel();
             tokio::spawn(async move {
-                if let Ok(instances) = registry.discover(&name).await {
-                    let _ = tx.send(instances);
-                }
-                loop {
-                    let mut connected = false;
-                    for endpoint in
-                        registry_endpoints(registry.endpoints(), "http://127.0.0.1:2379")
-                    {
-                        match stream_etcd_registry_watch(&registry, &endpoint, &name, tx.clone())
-                            .await
+                let watch_loop = async {
+                    if let Ok(instances) = registry.discover(&name).await {
+                        let _ = tx.send(instances);
+                    }
+                    loop {
+                        let mut connected = false;
+                        for endpoint in
+                            registry_endpoints(registry.endpoints(), "http://127.0.0.1:2379")
                         {
-                            Ok(()) => {
-                                connected = true;
-                                break;
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    service = %name,
-                                    endpoint = %endpoint,
-                                    error = %err,
-                                    "etcd registry watch failed"
-                                );
+                            match stream_etcd_registry_watch(
+                                &registry,
+                                &endpoint,
+                                &name,
+                                tx.clone(),
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    connected = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        service = %name,
+                                        endpoint = %endpoint,
+                                        error = %err,
+                                        "etcd registry watch failed"
+                                    );
+                                }
                             }
                         }
+                        if !connected {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
-                    if !connected {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
+                };
+                tokio::select! { _=tx.closed()=>{}, _=watch_loop=>{} }
             });
             Ok(rx)
         })
@@ -697,7 +705,7 @@ impl Registry for ConsulRegistry {
             return Ok(instances);
         }
 
-        Ok(Vec::new())
+        anyhow::bail!("all consul endpoints failed during discovery for {name}")
     }
 }
 

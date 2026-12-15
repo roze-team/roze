@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+roze-context = { path = "../roze-context" }
 anyhow.workspace = true
 log.workspace = true
 roze-config = { path = "../roze-config" }

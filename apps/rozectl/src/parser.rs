@@ -558,6 +558,7 @@ fn parse_rest_route(line: &str, line_no: usize) -> Result<Option<RestRoute>, Par
 
 fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSpec, ParseError> {
     let mut server = ServerSpec::default();
+    let mut seen = std::collections::HashSet::new();
 
     while *i < lines.len() {
         let (line_no, raw) = lines[*i];
@@ -567,7 +568,7 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
             continue;
         }
         if line == ")" {
-            break;
+            return Ok(server);
         }
 
         let mut parts = line.splitn(2, ':');
@@ -577,6 +578,14 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
             return invalid(line_no, "expected `key: value` inside @server block");
         }
 
+        let canonical = if key == "jwtTransition" {
+            "jwtTrans"
+        } else {
+            key
+        };
+        if !matches!(key, "middleware" | "middlewares") && !seen.insert(canonical) {
+            return invalid(line_no, "duplicate @server setting");
+        }
         match key {
             "prefix" => server.prefix = Some(value.to_string()),
             "group" => server.group = Some(value.to_string()),
@@ -617,7 +626,10 @@ fn parse_server_block(lines: &[(usize, &str)], i: &mut usize) -> Result<ServerSp
         }
     }
 
-    Ok(server)
+    invalid(
+        lines.last().map_or(1, |line| line.0),
+        "unterminated @server block",
+    )
 }
 
 fn parse_name_list(input: &str) -> Vec<String> {
@@ -1103,6 +1115,16 @@ fn invalid<T>(line_no: usize, message: impl Into<String>) -> Result<T, ParseErro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_ambiguous_route_settings() {
+        for lines in [
+            vec![(1, "timeout: 2s"), (2, "timeout: 4s"), (3, ")")],
+            vec![(1, "jwtTrans: A"), (2, "jwtTransition: B"), (3, ")")],
+            vec![(1, "maxBytes: 10")],
+        ] {
+            assert!(super::parse_server_block(&lines, &mut 0).is_err());
+        }
+    }
     use super::*;
 
     #[test]

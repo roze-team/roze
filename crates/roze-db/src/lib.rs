@@ -18,6 +18,16 @@ use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DbErr, TransactionError, TransactionTrait,
 };
 
+/// Stops waiting when the request ends. This does not guarantee server-side cancellation.
+pub async fn query_with_context<T>(
+    ctx: &roze_context::Context,
+    query: impl Future<Output = Result<T, DbErr>>,
+) -> Result<T, DbErr> {
+    ctx.run_until_cancelled(query)
+        .await
+        .map_err(|reason| DbErr::Custom(format!("database query interrupted: {reason:?}")))?
+}
+
 pub async fn connect(config: &DatabaseConfig) -> Result<DatabaseConnection, DbErr> {
     if config.mode == DatabaseMode::Sharded {
         return Err(DbErr::Custom(
@@ -38,6 +48,7 @@ async fn connect_url(config: &DatabaseConfig, url: &str) -> Result<DatabaseConne
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+        .acquire_timeout(Duration::from_secs(config.connect_timeout_secs))
         .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
         .sqlx_logging(config.sqlx_logging)
         .sqlx_logging_level(log::LevelFilter::Debug)
@@ -593,6 +604,14 @@ fn jump_consistent_hash(mut key: u64, buckets: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_query_is_never_polled() {
+        let ctx = roze_context::Context::background();
+        ctx.cancel();
+        let result = query_with_context::<()>(&ctx, async { panic!("unexpected query") }).await;
+        assert!(matches!(result, Err(DbErr::Custom(_))));
+    }
 
     #[test]
     fn configuration_round_trips() {

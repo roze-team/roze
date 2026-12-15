@@ -20,19 +20,28 @@ struct FlightEntry {
 #[derive(Debug, Default)]
 struct FlightState {
     running: bool,
+    retired: bool,
     result: Option<Result<Arc<dyn Any + Send + Sync>, String>>,
 }
 
-struct RunningFlight<'a>(&'a FlightEntry);
+struct RunningFlight<'a> {
+    group: &'a SingleFlightGroup,
+    key: &'a str,
+    entry: &'a Arc<FlightEntry>,
+}
 
 impl Drop for RunningFlight<'_> {
     fn drop(&mut self) {
-        self.0
+        // A reset may have installed a new flight while this one was running.
+        self.group
+            .entries
+            .remove_if(self.key, |_, entry| Arc::ptr_eq(entry, self.entry));
+        self.entry
             .state
             .lock()
             .expect("singleflight entry lock poisoned")
-            .running = false;
-        self.0.notify.notify_waiters();
+            .retired = true;
+        self.entry.notify.notify_waiters();
     }
 }
 
@@ -59,13 +68,15 @@ impl SingleFlightGroup {
             .clone()
     }
 
+    /// Share a result only with callers that joined this in-flight load.
     pub async fn do_call<T, F, Fut>(&self, key: impl AsRef<str>, loader: F) -> Result<T, String>
     where
         T: Clone + Send + Sync + 'static,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
-        let entry = self.entry_for(key.as_ref());
+        let key = key.as_ref();
+        let mut entry = self.entry_for(key);
         let mut loader = Some(loader);
 
         loop {
@@ -73,6 +84,7 @@ impl SingleFlightGroup {
             enum Action {
                 Load,
                 Wait,
+                Retry,
             }
 
             let action = {
@@ -90,7 +102,9 @@ impl SingleFlightGroup {
                     };
                 }
 
-                if !state.running {
+                if state.retired {
+                    Action::Retry
+                } else if !state.running {
                     state.running = true;
                     Action::Load
                 } else {
@@ -100,7 +114,11 @@ impl SingleFlightGroup {
 
             match action {
                 Action::Load => {
-                    let _running = RunningFlight(&entry);
+                    let _running = RunningFlight {
+                        group: self,
+                        key,
+                        entry: &entry,
+                    };
                     let output =
                         loader.take().expect("singleflight loader already consumed")().await;
                     let mut state = entry
@@ -112,13 +130,16 @@ impl SingleFlightGroup {
                         Err(err) => Err(err),
                     });
                 }
-                Action::Wait => {
-                    notified.await;
+                Action::Wait => notified.await,
+                Action::Retry => {
+                    drop(notified);
+                    entry = self.entry_for(key);
                 }
             }
         }
     }
 
+    /// Detach the current flight without cancelling callers already attached to it.
     pub async fn reset(&self, key: impl AsRef<str>) {
         self.entries.remove(key.as_ref());
     }
@@ -142,6 +163,7 @@ mod tests {
             a_group
                 .do_call("user:1", || async {
                     a_calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
                     Ok::<_, String>(42u32)
                 })
                 .await
@@ -151,6 +173,7 @@ mod tests {
             b_group
                 .do_call("user:1", || async {
                     b_calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
                     Ok::<_, String>(42u32)
                 })
                 .await
@@ -160,6 +183,39 @@ mod tests {
         assert_eq!(a.await.expect("join"), 42);
         assert_eq!(b.await.expect("join"), 42);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(group.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_wakes_existing_waiters() {
+        let group = SingleFlightGroup::new();
+        let mut leader =
+            Box::pin(group.do_call("key", || std::future::pending::<Result<u32, String>>()));
+        let mut follower = Box::pin(group.do_call("key", || async { Ok(42u32) }));
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(leader.as_mut().poll(&mut cx).is_pending());
+        assert!(follower.as_mut().poll(&mut cx).is_pending());
+        drop(leader);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), follower)
+                .await
+                .unwrap(),
+            Ok(42)
+        );
+        assert!(group.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_results_do_not_persist() {
+        let group = SingleFlightGroup::new();
+        assert_eq!(group.do_call("key", || async { Ok(1) }).await, Ok(1));
+        assert!(group
+            .do_call("key", || async { Err::<i32, _>("failed".into()) })
+            .await
+            .is_err());
+        assert_eq!(group.do_call("key", || async { Ok(2) }).await, Ok(2));
+        assert!(group.entries.is_empty());
     }
 }
 #[tokio::test]
@@ -181,6 +237,7 @@ async fn cancelled_loader_releases_the_key() {
     started.notified().await;
     leader.abort();
     assert!(leader.await.unwrap_err().is_cancelled());
+    assert!(group.entries.is_empty());
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         group.do_call("key", || async { Ok(42) }),

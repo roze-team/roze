@@ -831,7 +831,7 @@ pub fn request_context<T>(request: &Request<T>) -> Context {
                 .and_then(|raw| raw.parse::<u64>().ok())
                 .map(Duration::from_millis)
             {
-                Some(timeout) => ctx.with_timeout(timeout),
+                Some(timeout) => ctx.with_timeout_limit(timeout),
                 None => ctx,
             };
             match request
@@ -909,6 +909,9 @@ pub fn apply_request_context<T>(request: &mut Request<T>, context: &Context) {
 }
 
 fn timeout_metadata_millis(timeout: Duration) -> String {
+    if timeout.is_zero() {
+        return "0".into();
+    }
     timeout.as_millis().max(1).to_string()
 }
 
@@ -1269,12 +1272,13 @@ pub fn client_request<T>(
     config: Option<&roze_config::RpcClientConfig>,
 ) -> Request<T> {
     let mut request = Request::new(payload);
-    if let Some(timeout) = context.remaining_timeout() {
-        request.set_timeout(timeout);
-    } else {
-        request.set_timeout(options.request_timeout);
-    }
-    apply_request_context(&mut request, context);
+    let bounded = context.with_timeout_limit(options.request_timeout);
+    request.set_timeout(
+        bounded
+            .remaining_timeout()
+            .unwrap_or(options.request_timeout),
+    );
+    apply_request_context(&mut request, &bounded);
     apply_client_auth(&mut request, &options, config);
     request
 }
@@ -1548,7 +1552,7 @@ pub fn begin_method(
         }
     }
     let request_ctx = match policy.timeout {
-        Some(timeout) => request_ctx.with_timeout(timeout),
+        Some(timeout) => request_ctx.with_timeout_limit(timeout),
         None => request_ctx,
     };
     let request_id = request_ctx.request_id();
@@ -1722,7 +1726,15 @@ where
             attempt = attempt + 1,
             "RPC attempt starting"
         );
-        let response = call().await;
+        let response = match context.run_until_cancelled(async { call().await }).await {
+            Ok(value) => value,
+            Err(roze_context::CancelReason::Canceled) => {
+                break Err(Status::cancelled("RPC cancelled"))
+            }
+            Err(roze_context::CancelReason::DeadlineExceeded) => {
+                break Err(Status::deadline_exceeded("RPC deadline exceeded"))
+            }
+        };
         match response {
             Ok(value) => {
                 tracing::debug!(
@@ -1778,7 +1790,16 @@ where
                     break Err(status);
                 }
                 if !delay.is_zero() {
-                    sleep(delay).await;
+                    if let Err(reason) = context.run_until_cancelled(sleep(delay)).await {
+                        break Err(match reason {
+                            roze_context::CancelReason::Canceled => {
+                                Status::cancelled("RPC retry cancelled")
+                            }
+                            roze_context::CancelReason::DeadlineExceeded => {
+                                Status::deadline_exceeded("RPC retry deadline exceeded")
+                            }
+                        });
+                    }
                 }
                 if let Some(status) = retry_context_status(context, Duration::ZERO) {
                     tracing::debug!(protocol = "rpc", service, method, decision = ?status.code(), "RPC retry stopped after backoff");
@@ -2653,10 +2674,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_status_stops_when_backoff_exceeds_deadline() {
+    async fn retry_status_skips_expired_call() {
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_clone = attempts.clone();
-        let context = Context::background().with_timeout(Duration::from_nanos(1));
+        let context = Context::background().with_timeout(Duration::ZERO);
 
         let err = retry_status(
             "catalog",
@@ -2679,7 +2700,18 @@ mod tests {
         .expect_err("expired deadline must stop retries");
 
         assert_eq!(err.code(), Code::DeadlineExceeded);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn backoff_must_fit_remaining_budget() {
+        let context = Context::background().with_timeout(Duration::from_secs(1));
+        assert_eq!(
+            retry_context_status(&context, Duration::from_secs(2))
+                .unwrap()
+                .code(),
+            Code::DeadlineExceeded
+        );
     }
 
     #[tokio::test]
@@ -2709,7 +2741,7 @@ mod tests {
         .expect_err("cancelled context must stop retries");
 
         assert_eq!(err.code(), Code::Cancelled);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 
     #[test]

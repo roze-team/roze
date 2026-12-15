@@ -390,6 +390,7 @@ impl Default for BreakerState {
 
 #[derive(Debug, Default)]
 struct SheddingState {
+    recovery_limit: Option<usize>,
     in_flight: usize,
     buckets: VecDeque<SheddingBucket>,
     open_until: Option<Instant>,
@@ -513,7 +514,8 @@ impl SheddingRegistry {
         if shedding_is_open(&mut state, now) {
             return false;
         }
-        if state.in_flight >= config.concurrency.max(1) {
+        let limit = config.concurrency.max(1);
+        if state.in_flight >= state.recovery_limit.unwrap_or(limit).min(limit) {
             return false;
         }
         state.in_flight = state.in_flight.saturating_add(1);
@@ -530,9 +532,17 @@ impl SheddingRegistry {
         let now = Instant::now();
         let mut state = self.states.entry(key.into()).or_default();
         state.in_flight = state.in_flight.saturating_sub(1);
+        if shedding_is_open(&mut state, now) {
+            return;
+        }
         record_shedding_sample(&mut state, now, success, latency, config.window);
-        if should_shed(&state, config) {
+        if should_shed(&state, config)
+            || (state.recovery_limit.is_some() && (!success || latency > config.max_avg_latency))
+        {
             state.open_until = Some(now + config.cool_down);
+        } else if let Some(limit) = state.recovery_limit {
+            let next = limit.saturating_add(1);
+            state.recovery_limit = (next < config.concurrency).then_some(next);
         }
     }
 
@@ -589,6 +599,8 @@ fn shedding_is_open(state: &mut SheddingState, now: Instant) -> bool {
             return true;
         }
         state.open_until = None;
+        state.buckets.clear();
+        state.recovery_limit = Some(1);
     }
     false
 }
@@ -855,6 +867,31 @@ mod tests {
 
         registry.record(key, true, Duration::from_millis(10), config);
         assert!(registry.allow(key, config));
+    }
+
+    #[test]
+    fn shedding_recovers_gradually_and_reopens_on_failed_probe() {
+        let registry = SheddingRegistry::new();
+        let config = SheddingConfig {
+            concurrency: 4,
+            min_samples: 1,
+            max_failure_ratio_per_mille: 500,
+            cool_down: Duration::ZERO,
+            window: Duration::from_secs(1),
+            max_avg_latency: Duration::from_secs(1),
+        };
+        let key = "probe";
+        assert!(registry.allow(key, config));
+        registry.record(key, false, Duration::ZERO, config);
+        assert!(registry.allow(key, config));
+        assert!(!registry.allow(key, config));
+        registry.record(key, false, Duration::ZERO, config);
+        assert!(registry.allow(key, config));
+        assert!(!registry.allow(key, config));
+        registry.record(key, true, Duration::ZERO, config);
+        assert!(registry.allow(key, config));
+        assert!(registry.allow(key, config));
+        assert!(!registry.allow(key, config));
     }
 
     #[test]

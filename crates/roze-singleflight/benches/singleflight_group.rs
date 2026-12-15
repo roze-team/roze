@@ -17,19 +17,13 @@ fn bench_unique_keys(c: &mut Criterion) {
     });
 }
 
-fn bench_cached_same_key(c: &mut Criterion) {
+fn bench_sequential_same_key(c: &mut Criterion) {
     let runtime = Runtime::new().expect("create tokio runtime");
     let group = SingleFlightGroup::new();
-    runtime
-        .block_on(group.do_call("shared-key", || async { Ok::<_, String>(42u64) }))
-        .expect("seed singleflight result");
 
-    c.bench_function("singleflight_cached_same_key", |b| {
-        b.to_async(&runtime).iter(|| {
-            group.do_call(black_box("shared-key"), || async {
-                Err::<u64, _>("loader should not run".to_owned())
-            })
-        })
+    c.bench_function("singleflight_sequential_same_key", |b| {
+        b.to_async(&runtime)
+            .iter(|| group.do_call(black_box("shared-key"), || async { Ok::<_, String>(42u64) }))
     });
 }
 
@@ -53,7 +47,7 @@ fn bench_reset(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_unique_keys,
-    bench_cached_same_key,
+    bench_sequential_same_key,
     bench_reset
 );
 criterion_main!(benches);
