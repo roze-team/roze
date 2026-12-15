@@ -3,12 +3,12 @@ pub mod client_ip;
 pub mod error;
 pub mod extract;
 pub mod handler;
-pub mod middleware;
 pub mod mapping;
+pub mod middleware;
 pub mod response;
 pub mod rest;
-pub mod route_policy;
 mod route_params;
+pub mod route_policy;
 pub mod router;
 pub mod ws;
 

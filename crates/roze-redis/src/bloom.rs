@@ -29,9 +29,11 @@ impl NamespacedRedisClient {
 impl BloomFilter {
     fn offsets(&self, value: &[u8]) -> Vec<u32> {
         Sha256::digest(value)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(self.hashes as usize)
-            .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()) % self.bits)
+            .map(|chunk| u32::from_be_bytes(*chunk) % self.bits)
             .collect()
     }
 
