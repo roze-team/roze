@@ -517,9 +517,26 @@ impl ServiceGroup {
         }
     }
 
+    /// Drain on Ctrl+C and, on Unix, the SIGTERM sent by container runtimes.
     pub async fn start(self) -> anyhow::Result<()> {
-        self.start_with_shutdown(roze_shutdown::listen_for_ctrl_c())
-            .await
+        let ctrl_c = roze_shutdown::listen_for_ctrl_c();
+        #[cfg(unix)]
+        let shutdown = {
+            use tokio::signal::unix::{signal, SignalKind};
+
+            // Install before spawning services so readiness cannot race registration.
+            let mut terminate = signal(SignalKind::terminate())
+                .context("register service group SIGTERM handler")?;
+            async move {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let shutdown = ctrl_c;
+        self.start_with_shutdown(shutdown).await
     }
 
     pub async fn start_with_shutdown<F>(self, shutdown: F) -> anyhow::Result<()>

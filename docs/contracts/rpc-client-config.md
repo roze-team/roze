@@ -219,6 +219,23 @@ outage and client restart cannot resurrect the endpoint. It removes the
 container on exit. Check the `roze.test=registry-outage` Docker label after
 an interrupted run.
 
+### Docker SIGTERM regression
+
+On Unix, `ServiceGroup::start()` listens for SIGTERM and Ctrl+C. Callers of
+`start_with_shutdown` continue to supply their own shutdown future. Rebuild
+services with the updated runtime and make sure the RPC process receives
+the container stop signal (use an exec-form entrypoint).
+
+Run `python3 scripts/rpc-sigterm-smoke.py` on Linux amd64 with glibc, a local
+Docker daemon, cached Cargo dependencies, and the local images
+`rust:1.98-bookworm` and `quay.io/coreos/etcd:v3.5.15`. The script generates a
+temporary RPC project and runs Etcd, a server and a client in an isolated
+network namespace with no published ports. It holds an Echo call open,
+requests SIGTERM with an eight-second Docker grace period, checks that Etcd
+has withdrawn the address while the server is still running, then releases
+the call and verifies the response, ordered lifecycle events and exit code.
+Docker must report only signal 15. Containers are removed by a unique run label.
+
 ## Retry Backoff And Deadlines
 
 Generated RPC clients pass the inbound `roze_context::Context` into the shared
