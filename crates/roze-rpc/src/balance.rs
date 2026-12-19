@@ -139,6 +139,7 @@ impl EwmaP2cBalancer {
         state.inflight.fetch_add(1, Ordering::AcqRel);
         state.last_picked_nanos.store(now_nanos, Ordering::Relaxed);
         Some(AttemptLease {
+            reservation: None,
             instance,
             state,
             config: self.config,
@@ -238,6 +239,7 @@ impl Balancer for EwmaP2cBalancer {
 #[derive(Debug)]
 #[must_use = "an attempt lease must be finished or dropped to release in-flight state"]
 pub struct AttemptLease {
+    pub(crate) reservation: Option<crate::rpc::admission::Reservation>,
     instance: ServiceInstance,
     state: Arc<InstanceLoad>,
     config: EwmaP2cConfig,
@@ -260,6 +262,9 @@ impl AttemptLease {
             return;
         }
         self.settled = true;
+        if let Some(reservation) = self.reservation.take() {
+            reservation.finish(&self.instance.addr, outcome);
+        }
         self.state.decrement_inflight();
         let now_nanos = duration_nanos(self.clock_started.elapsed());
         let previous_updated = self

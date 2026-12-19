@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     time::Duration,
@@ -135,7 +135,7 @@ impl KubernetesRegistry {
     }
 
     fn instances(&self, slices: &BTreeMap<String, EndpointSlice>) -> Vec<ServiceInstance> {
-        let mut addresses = BTreeSet::new();
+        let mut addresses = BTreeMap::new();
         for slice in slices.values() {
             let port = self.port.or_else(|| {
                 slice.ports.iter().find_map(|port| {
@@ -149,10 +149,12 @@ impl KubernetesRegistry {
                 continue;
             };
             for endpoint in &slice.endpoints {
-                if endpoint.conditions.ready.unwrap_or(true) {
+                if endpoint.conditions.ready.unwrap_or(true)
+                    && endpoint.conditions.terminating != Some(true)
+                {
                     for address in &endpoint.addresses {
                         if let Ok(ip) = address.parse::<IpAddr>() {
-                            addresses.insert(SocketAddr::new(ip, port));
+                            addresses.insert(SocketAddr::new(ip, port), endpoint.zone.clone());
                         }
                     }
                 }
@@ -160,7 +162,13 @@ impl KubernetesRegistry {
         }
         addresses
             .into_iter()
-            .map(|address| ServiceInstance::new(&self.service, address.to_string()))
+            .map(|(address, zone)| {
+                let mut instance = ServiceInstance::new(&self.service, address.to_string());
+                if let Some(zone) = zone {
+                    instance.metadata.insert("zone".into(), zone);
+                }
+                instance
+            })
             .collect()
     }
 
@@ -340,6 +348,7 @@ struct SlicePort {
 
 #[derive(Deserialize)]
 struct SliceEndpoint {
+    zone: Option<String>,
     addresses: Vec<String>,
     #[serde(default)]
     conditions: SliceConditions,
@@ -347,6 +356,7 @@ struct SliceEndpoint {
 
 #[derive(Default, Deserialize)]
 struct SliceConditions {
+    terminating: Option<bool>,
     ready: Option<bool>,
 }
 
@@ -439,7 +449,7 @@ mod tests {
             port: None,
         };
         let slice_a = r#"{"metadata":{"name":"a"},"ports":[{"port":8080}],"endpoints":[{"addresses":["10.0.0.1"]},{"addresses":["10.0.0.9"],"conditions":{"ready":false}}]}"#;
-        let slice_b = r#"{"metadata":{"name":"b"},"ports":[{"port":8080}],"endpoints":[{"addresses":["10.0.0.1","fd00::2"]}]}"#;
+        let slice_b = r#"{"metadata":{"name":"b"},"ports":[{"port":8080}],"endpoints":[{"addresses":["10.0.0.1","fd00::2"],"zone":"east"},{"addresses":["10.0.0.2"],"conditions":{"terminating":true}}]}"#;
         let server = tokio::spawn(async move {
             let list = format!(
                 r#"{{"metadata":{{"resourceVersion":"10"}},"items":[{slice_a},{slice_b}]}}"#
@@ -475,7 +485,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            addresses(receiver.try_recv().unwrap()),
+            addresses({
+                let first = receiver.try_recv().unwrap();
+                assert_eq!(first[1].metadata["zone"], "east");
+                first
+            }),
             ["10.0.0.1:8080", "[fd00::2]:8080"]
         );
         assert_eq!(addresses(receiver.try_recv().unwrap()), ["10.0.0.1:8080"]);

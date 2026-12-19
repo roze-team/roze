@@ -150,6 +150,75 @@ startup, stores the cloneable client in a framework-owned field, registers an
 `<name>()` accessor. Client channels are owned by the service context and are
 dropped through the normal service shutdown lifecycle.
 
+## Dynamic client stability
+
+Generated clients with `power_of_two_choices` (the default) use dynamic selection
+for two or more static endpoints, Etcd and in-cluster Kubernetes discovery.
+Direct targets and other balancers keep their existing connection behavior.
+For example, a deployment outside Kubernetes can use the following configuration.
+
+```yaml
+rpc_clients:
+  orders:
+    etcd:
+      hosts: ["http://etcd-1:2379", "http://etcd-2:2379", "http://etcd-3:2379"]
+      key: orders.rpc
+    timeout_ms: 2000
+```
+
+Set the key to the registered service name. The generated method name and
+protocol service name do not override that key. Each dynamic client is scoped
+to one upstream. The registry supplies addresses and the client connects
+directly to the selected gRPC server.
+
+* Set `ROZE_RPC_ZONE` on API and RPC processes to prefer a matching zone.
+  Roze registrations carry the zone as instance metadata. Kubernetes uses the
+  EndpointSlice endpoint zone and excludes terminating or unready endpoints.
+  Leave the variable unset to consider all zones equally. A retry avoids the
+  previous address when another eligible address exists, even across zones.
+* Watch updates and periodic lookup results replace the full list, including
+  an empty list. The default cache TTL is five seconds. A failed lookup uses
+  the last successful list for at most 60 seconds from observation, with a
+  one-second cooldown between failed refreshes. Discovery has a 500 ms ceiling
+  within the request timeout. Etcd divides 90% of that budget among configured
+  hosts so that a stalled first host leaves time for failover. Expiration
+  without refresh fails closed.
+* To allow cold starts during an outage, set `ROZE_RPC_SNAPSHOT_DIR` to an
+  existing private writable directory on persistent storage. Use a dedicated
+  directory per deployment and replica, owned by the service user (mode 0700
+  on Linux). Only trusted processes may write there since the files determine
+  RPC destinations. Without the variable, caching stays in memory. Replacement
+  is atomic and an empty result writes an empty snapshot. Never share this
+  directory between clusters. Restore rejects malformed, future-dated, expired,
+  mismatched or oversized (over 4 MiB) files. Disk errors emit a warning.
+* New endpoints start with four simultaneous requests. The warm-up ceiling
+  grows linearly to 512 over 30 seconds. A separate per-client, per-address
+  concurrency window starts at 64, halves on transport failure, timeout or
+  overload, and increases by one after a window of successes (range 1–512).
+  Saturation returns `ResourceExhausted` without a transport retry. Cancellation
+  releases the slot. Three consecutive qualifying failures open
+  the circuit for five seconds. One bounded gRPC health check then competes
+  for the single half-open slot. A peer without health support can recover
+  through a successful trial request. Business validation errors do not trip
+  the circuit. These limits do not grant extra retries or extend deadlines.
+* Regenerate RPC server entrypoints with the updated `rozectl` and use the
+  matching runtime. On shutdown the server starts deregistration with a
+  two-second timeout, waits 500 ms for propagation, then lets tonic drain
+  existing requests. Reserve sufficient termination time for these steps and
+  in-flight requests. Final cleanup retries a failed deregistration.
+
+### Isolated registry outage drill
+
+Run `cargo test --locked -p roze-rpc --test registry_outage -- --ignored --nocapture`
+on a Docker host with `quay.io/coreos/etcd:v3.5.15` already cached. The test
+starts a temporary loopback-only Etcd and a local gRPC health service. It
+checks failover from a stalled address and automatic probing, stops its own
+Etcd, verifies live and restarted clients, restarts Etcd, drains an in-flight
+gRPC request, then verifies that another
+outage and client restart cannot resurrect the endpoint. It removes the
+container on exit. Check the `roze.test=registry-outage` Docker label after
+an interrupted run.
+
 ## Retry Backoff And Deadlines
 
 Generated RPC clients pass the inbound `roze_context::Context` into the shared

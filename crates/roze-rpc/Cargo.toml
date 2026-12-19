@@ -24,6 +24,8 @@ roze-trace = { path = "../roze-trace" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tonic-health.workspace = true
@@ -33,7 +35,6 @@ criterion.workspace = true
 roze-http = { path = "../roze-http" }
 roze-log = { path = "../roze-log" }
 roze-middleware = { path = "../roze-middleware" }
-tempfile.workspace = true
 tower.workspace = true
 
 [[bench]]

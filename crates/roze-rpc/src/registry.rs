@@ -136,6 +136,7 @@ impl Registry for DnsRegistry {
 
 #[derive(Clone)]
 pub struct EtcdRegistry {
+    range_timeout: Duration,
     endpoints: Vec<String>,
     prefix: String,
     ttl_seconds: u64,
@@ -219,6 +220,7 @@ impl EtcdRegistry {
         }
 
         Ok(Self {
+            range_timeout: Duration::from_secs(5),
             endpoints: config.endpoints.clone(),
             prefix: normalize_etcd_registry_prefix(&config.prefix),
             ttl_seconds: config.ttl_seconds.max(1),
@@ -236,6 +238,13 @@ impl EtcdRegistry {
         } else {
             &self.endpoints
         }
+    }
+
+    pub(crate) fn with_discovery_budget(mut self, budget: Duration) -> Self {
+        // Leave room for scheduling and decoding inside the outer client timeout.
+        let count = self.endpoints.len().max(1) as u32;
+        self.range_timeout = budget.mul_f64(0.9) / count;
+        self
     }
 
     async fn grant_lease(&self, endpoint: &str) -> anyhow::Result<String> {
@@ -510,11 +519,17 @@ impl Registry for EtcdRegistry {
         });
 
         for endpoint in registry_endpoints(self.endpoints(), "http://127.0.0.1:2379") {
-            let resp = self.post_json(&endpoint, "/v3/kv/range", &body).await;
-
-            let resp = match resp {
-                Ok(resp) => resp,
-                Err(err) => {
+            let range = async {
+                let response = self.post_json(&endpoint, "/v3/kv/range", &body).await?;
+                Ok::<_, anyhow::Error>(response.json::<EtcdRangeResponse>().await?)
+            };
+            let payload = match tokio::time::timeout(self.range_timeout, range).await {
+                Ok(Ok(payload)) => payload,
+                Err(_) => {
+                    tracing::warn!(service = %name, "etcd range timeout; trying next endpoint");
+                    continue;
+                }
+                Ok(Err(err)) => {
                     tracing::warn!(
                         service = %name,
                         endpoint = %endpoint,
@@ -525,7 +540,6 @@ impl Registry for EtcdRegistry {
                 }
             };
 
-            let payload: EtcdRangeResponse = resp.json().await?;
             let mut instances = Vec::new();
             if let Some(kvs) = payload.kvs {
                 for kv in kvs {

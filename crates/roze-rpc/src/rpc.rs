@@ -35,6 +35,8 @@ use roze_trace::generate_trace_id;
 use tokio::time::sleep;
 use tracing::info;
 
+pub(crate) mod admission;
+mod discovery;
 mod method_observation;
 use method_observation::method_observed;
 pub use method_observation::run_method;
@@ -122,7 +124,9 @@ pub struct DynamicRpcChannels {
     options: RpcClientOptions,
     balancer: EwmaP2cBalancer,
     channels: Arc<DashMap<String, Channel>>,
-    cache: Arc<Mutex<Option<DynamicDiscoveryCache>>>,
+    cache: Arc<tokio::sync::Mutex<discovery::Cache>>,
+    admission: Arc<admission::Admission>,
+    key: Option<String>,
     cache_ttl: Duration,
     watch: Arc<RegistryWatch>,
 }
@@ -150,12 +154,6 @@ impl Drop for RegistryWatch {
 enum DynamicDiscoverySource {
     Static(Arc<Vec<ServiceInstance>>),
     Registry(Arc<dyn Registry>),
-}
-
-#[derive(Debug, Clone)]
-struct DynamicDiscoveryCache {
-    discovered_at: Instant,
-    instances: Vec<ServiceInstance>,
 }
 
 pub struct DynamicRpcAttempt {
@@ -200,18 +198,32 @@ impl DynamicRpcChannels {
             DynamicDiscoverySource::Static(Arc::new(instances))
         } else if let Some(etcd) = config.etcd.as_ref() {
             let registry_config = registry_config_from_rpc_client_etcd(etcd);
-            DynamicDiscoverySource::Registry(Arc::new(EtcdRegistry::try_new(&registry_config)?))
+            let budget = Duration::from_millis(config.timeout_ms).min(discovery::LOOKUP_TIMEOUT);
+            DynamicDiscoverySource::Registry(Arc::new(
+                EtcdRegistry::try_new(&registry_config)?.with_discovery_budget(budget),
+            ))
         } else if let Some(target) = kubernetes_target(config) {
             DynamicDiscoverySource::Registry(Arc::new(KubernetesRegistry::in_cluster(target)?))
         } else {
             return Ok(None);
         };
+        let key = config.etcd.as_ref().map(|e| e.key.clone());
+        let scope = serde_json::to_string(&(
+            config.etcd.as_ref().map(|e| (&e.hosts, &e.key, &e.user)),
+            kubernetes_target(config),
+            &config.app,
+        ))?;
+        let dir = std::env::var_os("ROZE_RPC_SNAPSHOT_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
         Ok(Some(Self {
             source,
             options: RpcClientOptions::from_config(config),
             balancer: EwmaP2cBalancer::default(),
             channels: Arc::new(DashMap::new()),
-            cache: Arc::new(Mutex::new(None)),
+            cache: Arc::new(tokio::sync::Mutex::new(discovery::Cache::new(dir, &scope))),
+            admission: Arc::new(admission::Admission::new(local_zone())),
+            key,
             cache_ttl: Duration::from_secs(5),
             watch: Arc::new(RegistryWatch::default()),
         }))
@@ -224,10 +236,7 @@ impl DynamicRpcChannels {
 
     pub async fn attempt(&self, service: &str) -> Result<DynamicRpcAttempt, Status> {
         let instances = self.instances(service).await?;
-        let lease = self
-            .balancer
-            .pick_tracked(&instances)
-            .ok_or_else(|| Status::unavailable("no available RPC instances"))?;
+        let lease = self.admission.acquire(&instances, &self.balancer)?;
         let addr = lease.instance().addr.clone();
         if let Some(channel) = self.channels.get(&addr).map(|entry| entry.clone()) {
             return Ok(DynamicRpcAttempt { channel, lease });
@@ -250,10 +259,11 @@ impl DynamicRpcChannels {
     /// every discovered address here prevents one dead endpoint from making the
     /// otherwise healthy dynamic client impossible to construct.
     pub async fn initial_channel(&self, service: &str) -> anyhow::Result<Channel> {
-        let instances = self
+        let mut instances = self
             .instances(service)
             .await
             .map_err(|status| anyhow::anyhow!(status.message().to_owned()))?;
+        self.admission.sort_initial(&mut instances);
         let mut last_error = None;
         for instance in instances {
             if let Some(channel) = self.channels.get(&instance.addr).map(|entry| entry.clone()) {
@@ -282,46 +292,29 @@ impl DynamicRpcChannels {
         let instances = match &self.source {
             DynamicDiscoverySource::Static(instances) => instances.as_ref().clone(),
             DynamicDiscoverySource::Registry(registry) => {
+                let service = self.key.as_deref().unwrap_or(service);
                 self.ensure_registry_watch(service, registry).await;
-                if let Some(instances) = self.cached_instances(false) {
-                    instances
-                } else {
-                    match registry.discover(service).await {
-                        Ok(instances) if !instances.is_empty() => {
-                            *self.cache.lock().expect("RPC discovery cache poisoned") =
-                                Some(DynamicDiscoveryCache {
-                                    discovered_at: Instant::now(),
-                                    instances: instances.clone(),
-                                });
-                            instances
-                        }
-                        Ok(_) => self.cached_instances(true).ok_or_else(|| {
-                            Status::unavailable("RPC registry returned no instances")
-                        })?,
-                        Err(_) => self
-                            .cached_instances(true)
-                            .ok_or_else(|| Status::unavailable("RPC registry discovery failed"))?,
-                    }
-                }
+                self.cache
+                    .lock()
+                    .await
+                    .resolve(
+                        registry.as_ref(),
+                        service,
+                        self.cache_ttl,
+                        self.options.request_timeout,
+                    )
+                    .await?
             }
         };
         let active = instances
             .iter()
+            .filter(|i| admission::eligible(i))
             .map(|instance| instance.addr.as_str())
             .collect::<std::collections::HashSet<_>>();
+        self.admission.prune(&active);
         self.channels
             .retain(|addr, _| active.contains(addr.as_str()));
         Ok(instances)
-    }
-
-    fn cached_instances(&self, allow_stale: bool) -> Option<Vec<ServiceInstance>> {
-        let cache = self.cache.lock().expect("RPC discovery cache poisoned");
-        let entry = cache.as_ref()?;
-        if allow_stale || entry.discovered_at.elapsed() <= self.cache_ttl {
-            Some(entry.instances.clone())
-        } else {
-            None
-        }
     }
 
     async fn ensure_registry_watch(&self, service: &str, registry: &Arc<dyn Registry>) {
@@ -347,6 +340,8 @@ impl DynamicRpcChannels {
             }
         };
         let cache = Arc::clone(&self.cache);
+        let admission = self.admission.clone();
+        let channels = self.channels.clone();
         let watch = Arc::downgrade(&self.watch);
         let service = service.to_string();
         let mut watch_task = self
@@ -356,11 +351,15 @@ impl DynamicRpcChannels {
             .expect("RPC discovery watch lock poisoned");
         let task = tokio::spawn(async move {
             while let Some(instances) = receiver.recv().await {
-                *cache.lock().expect("RPC discovery cache poisoned") =
-                    Some(DynamicDiscoveryCache {
-                        discovered_at: Instant::now(),
-                        instances,
-                    });
+                let mut cache = cache.lock().await;
+                let active = instances
+                    .iter()
+                    .filter(|i| admission::eligible(i))
+                    .map(|i| i.addr.as_str())
+                    .collect();
+                admission.prune(&active);
+                channels.retain(|addr, _| active.contains(addr.as_str()));
+                cache.update(instances).await;
             }
             if let Some(watch) = watch.upgrade() {
                 watch.started.store(false, Ordering::Release);
@@ -399,7 +398,17 @@ pub fn finish_attempt_status_for<T>(
         };
         record_rpc_client_attempt(service, method, outcome_label);
     }
-    lease.finish(outcome);
+    // A validation or authentication error still proves the transport is healthy.
+    let transport = match result {
+        Err(s)
+            if !should_retry_status(s)
+                && !matches!(s.code(), Code::ResourceExhausted | Code::Cancelled) =>
+        {
+            AttemptOutcome::Success
+        }
+        _ => outcome,
+    };
+    lease.finish(transport);
 }
 
 impl RpcServer {
@@ -413,6 +422,12 @@ impl RpcServer {
         info!(addr = %self.config.addr, "building RPC server");
         Server::builder()
     }
+}
+
+fn local_zone() -> Option<String> {
+    std::env::var("ROZE_RPC_ZONE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 impl ServiceRegistrationGuard {
@@ -432,15 +447,32 @@ impl ServiceRegistrationGuard {
     ) -> anyhow::Result<Self> {
         let service_name = service_name.into();
         let addr = advertise_addr.to_string();
-        registry
-            .register(ServiceInstance::new(service_name.clone(), addr.clone()))
-            .await?;
+        let mut instance = ServiceInstance::new(service_name.clone(), addr.clone());
+        if let Some(zone) = local_zone() {
+            instance.metadata.insert("zone".into(), zone);
+        }
+        registry.register(instance).await?;
         Ok(Self {
             registry,
             service_name,
             addr,
             active: true,
         })
+    }
+
+    /// Withdraw before tonic sends GOAWAY. On failure the final shutdown retries.
+    pub async fn begin_drain(&mut self) {
+        if !self.active {
+            return;
+        }
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(2), self.shutdown()).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!("RPC deregistration pending at drain");
+        }
+        // Keep accepting requests while registry watches propagate the removal.
+        sleep(Duration::from_millis(500)).await;
     }
 
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
@@ -1718,6 +1750,7 @@ where
         .get_or_init(RetryBudgetRegistry::default)
         .record_call(&budget_key);
     let mut attempt = 0usize;
+    let mut previous = None;
     let result = loop {
         tracing::debug!(
             protocol = "rpc",
@@ -1726,7 +1759,13 @@ where
             attempt = attempt + 1,
             "RPC attempt starting"
         );
-        let response = match context.run_until_cancelled(async { call().await }).await {
+        let attempt_future =
+            admission::PREVIOUS.scope(std::cell::RefCell::new(previous.take()), async {
+                let result = call().await;
+                previous = admission::PREVIOUS.with(|last| last.take());
+                result
+            });
+        let response = match context.run_until_cancelled(attempt_future).await {
             Ok(value) => value,
             Err(roze_context::CancelReason::Canceled) => {
                 break Err(Status::cancelled("RPC cancelled"))
@@ -3089,7 +3128,9 @@ mod tests {
             options: RpcClientOptions::default(),
             balancer: EwmaP2cBalancer::default(),
             channels: Arc::new(DashMap::new()),
-            cache: Arc::new(Mutex::new(None)),
+            cache: Default::default(),
+            key: None,
+            admission: Default::default(),
             cache_ttl: Duration::from_secs(60),
             watch: Arc::new(RegistryWatch::default()),
         };

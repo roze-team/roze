@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {{
     );
     let registry = roze_rpc::registry::build_service_registry(&config)?
         .ok_or_else(|| anyhow::anyhow!("missing registry config"))?;
-    let mut registration = roze_rpc::rpc::ServiceRegistrationGuard::start_with_advertise_addr(
+    let registration = roze_rpc::rpc::ServiceRegistrationGuard::start_with_advertise_addr(
         registry.clone(),
         config.name.clone(),
         rpc.addr,
@@ -77,7 +77,10 @@ async fn main() -> anyhow::Result<()> {{
     rpc_health.refresh().await;
     let mut group = ServiceGroup::new();
     application::register_services(&mut group, &ctx)?;
+    let registration = std::sync::Arc::new(tokio::sync::Mutex::new(registration));
+    let drain_registration = registration.clone();
     group.add_fn(service_name.clone(), move |shutdown| {{
+        let drain_registration = drain_registration.clone();
         let ctx = ctx.clone();
             let grpc_health_service = grpc_health_service.clone();
             async move {{
@@ -88,6 +91,7 @@ async fn main() -> anyhow::Result<()> {{
                     .builder()
                     .serve_with_shutdown(rpc_addr, routes, async move {{
                         shutdown.wait().await;
+                        drain_registration.lock().await.begin_drain().await;
                         tracing::info!(event = roze_log::events::RPC_SERVER_SHUTDOWN_REQUESTED, protocol = "rpc", "RPC shutdown requested");
                     }})
                     .await
@@ -105,7 +109,7 @@ async fn main() -> anyhow::Result<()> {{
         }}
     }});
     let result = group.start().await;
-    registration.shutdown().await?;
+    registration.lock().await.shutdown().await?;
     tracing::info!(event = roze_log::events::SERVICE_REGISTRY_UNREGISTERED, service = %service_name, protocol = "rpc", "service unregistered");
     match &result {{
         Ok(()) => tracing::info!(event = roze_log::events::SERVICE_STOPPED, service = %service_name, protocol = "rpc", "service stopped"),
@@ -1480,6 +1484,7 @@ mod tests {
         assert!(rendered.contains("roze_grpc::GrpcRouter::new(grpc_health_service)"));
         assert!(rendered.contains(".add_service(UserServer::new"));
         assert!(rendered.contains(".serve_with_shutdown(rpc_addr"));
+        assert!(rendered.contains("shutdown.wait().await;\n                        drain_registration.lock().await.begin_drain().await;"));
         assert!(rendered.contains("group.add_fn(\"grpc-health-sync\""));
         assert!(rendered.contains("run_until(std::time::Duration::from_secs(1)"));
         assert!(rendered.contains("\"service configuration loaded\""));
