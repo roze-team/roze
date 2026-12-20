@@ -15,7 +15,7 @@ roze-config = { path = "../roze-config" }
 roze-context = { path = "../roze-context" }
 roze-error = { path = "../roze-error" }
 roze-jwt = { path = "../roze-jwt" }
-roze-grpc = { path = "../roze-grpc" }
+roze-grpc = { path = "../roze-grpc", default-features = false }
 roze-health = { path = "../roze-health" }
 roze-metrics = { path = "../roze-metrics" }
 roze-rate-limit = { path = "../roze-rate-limit" }

@@ -338,6 +338,7 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
     let req_ty = &route.request;
     let resp_ty = &route.response;
     let uses_idempotency = route_uses_idempotency(spec, route);
+    let binding = request_binding(spec, req_ty, uses_idempotency);
     let mut out = String::new();
 
     out.push_str(&format!(
@@ -347,7 +348,7 @@ fn render_route_method(spec: &ApiSpec, route: &RestRoute) -> String {
         resp_ty = proto_type_name(resp_ty)
     ));
     out.push_str(&format!(
-        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |request, request_ctx| async move {{\n",
+        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |{binding}, request_ctx| async move {{\n",
         handler
     ));
     if !route.permissions.is_empty() {
@@ -419,6 +420,7 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
     let req_ty = &method.request;
     let resp_ty = &method.response;
     let uses_idempotency = rpc_method_uses_idempotency(spec, method);
+    let binding = request_binding(spec, req_ty, uses_idempotency);
     let mut out = String::new();
 
     out.push_str(&format!(
@@ -428,7 +430,7 @@ fn render_rpc_method(spec: &ApiSpec, method: &RpcMethod) -> String {
         resp_ty = proto_type_name(resp_ty)
     ));
     out.push_str(&format!(
-        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |request, request_ctx| async move {{\n",
+        "        roze_rpc::rpc::run_method(self.ctx.config.name.as_str(), {:?}, request, Some(&self.ctx.config.governance), self.ctx.rate_limiter.as_ref(), |{binding}, request_ctx| async move {{\n",
         method.name
     ));
     if !method.permissions.is_empty() {
@@ -617,6 +619,14 @@ fn proto_to_app(spec: &ApiSpec, ty_name: &str, var: &str) -> String {
         .join(", ");
 
     format!("{ty_name} {{ {fields} }}")
+}
+
+fn request_binding(spec: &ApiSpec, ty_name: &str, uses_idempotency: bool) -> &'static str {
+    if uses_idempotency || request_uses_proto_fields(spec, ty_name) {
+        "request"
+    } else {
+        "_"
+    }
 }
 
 fn request_uses_proto_fields(spec: &ApiSpec, ty_name: &str) -> bool {
@@ -1777,6 +1787,8 @@ mod tests {
 
         let rendered = render_rpc(&spec);
         assert!(rendered.contains("let req = ListRolesRequest {  };"));
+        assert!(rendered.contains("|_, request_ctx| async move"));
+        assert_eq!(request_binding(&spec, "ListRolesRequest", true), "request");
         assert!(!rendered.contains("let req = request.into_inner();"));
     }
 

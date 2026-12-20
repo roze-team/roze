@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
@@ -131,8 +132,15 @@ impl EwmaP2cBalancer {
 
     #[must_use = "dropping the lease immediately records a cancelled attempt"]
     pub fn pick_tracked(&self, instances: &[ServiceInstance]) -> Option<AttemptLease> {
+        self.pick_candidates(instances)
+    }
+
+    pub(crate) fn pick_candidates<T: Borrow<ServiceInstance>>(
+        &self,
+        instances: &[T],
+    ) -> Option<AttemptLease> {
         let now_nanos = self.now_nanos();
-        self.synchronize(instances, now_nanos);
+        self.sync_candidates(instances, now_nanos);
         let instance = self.choose(instances, now_nanos)?.clone();
         let key = instance_identity(&instance);
         let state = self.state_for(&key, now_nanos);
@@ -150,11 +158,22 @@ impl EwmaP2cBalancer {
     }
 
     pub fn synchronize(&self, instances: &[ServiceInstance], now_nanos: u64) {
+        self.sync_candidates(instances, now_nanos);
+    }
+
+    fn sync_candidates<T: Borrow<ServiceInstance>>(&self, instances: &[T], now_nanos: u64) {
+        let mut key = String::new();
         for instance in instances {
-            let key = instance_identity(instance);
-            self.state_for(&key, now_nanos)
-                .last_seen_nanos
-                .store(now_nanos, Ordering::Relaxed);
+            write_identity(&mut key, instance.borrow());
+            if let Some(state) = self.states.get(key.as_str()) {
+                state
+                    .last_seen_nanos
+                    .fetch_max(now_nanos, Ordering::Relaxed);
+            } else {
+                self.state_for(&key, now_nanos)
+                    .last_seen_nanos
+                    .fetch_max(now_nanos, Ordering::Relaxed);
+            }
         }
         let stale_nanos = duration_nanos(self.config.stale_after);
         self.states.retain(|_, state| {
@@ -177,20 +196,23 @@ impl EwmaP2cBalancer {
     }
 
     fn state_for(&self, key: &str, now_nanos: u64) -> Arc<InstanceLoad> {
+        if let Some(state) = self.states.get(key) {
+            return Arc::clone(state.value());
+        }
         self.states
             .entry(key.to_owned())
             .or_insert_with(|| Arc::new(InstanceLoad::new(self.config, now_nanos)))
             .clone()
     }
 
-    fn choose<'a>(
+    fn choose<'a, T: Borrow<ServiceInstance>>(
         &self,
-        instances: &'a [ServiceInstance],
+        instances: &'a [T],
         now_nanos: u64,
     ) -> Option<&'a ServiceInstance> {
         match instances.len() {
             0 => None,
-            1 => instances.first(),
+            1 => instances.first().map(Borrow::borrow),
             len => {
                 let seed = self.cursor.fetch_add(1, Ordering::Relaxed) as usize;
                 let first_idx = mix_index(seed, len);
@@ -200,8 +222,8 @@ impl EwmaP2cBalancer {
                 } else {
                     second_idx
                 };
-                let first = &instances[first_idx];
-                let second = &instances[second_idx];
+                let first = instances[first_idx].borrow();
+                let second = instances[second_idx].borrow();
                 let first_state = self.state_for(&instance_identity(first), now_nanos);
                 let second_state = self.state_for(&instance_identity(second), now_nanos);
                 let force_after = duration_nanos(self.config.force_pick_after);
@@ -386,7 +408,16 @@ fn mix_index(seed: usize, len: usize) -> usize {
 }
 
 fn instance_identity(instance: &ServiceInstance) -> String {
-    format!("{}\0{}", instance.name, instance.addr)
+    let mut key = String::with_capacity(instance.name.len() + 1 + instance.addr.len());
+    write_identity(&mut key, instance);
+    key
+}
+
+fn write_identity(key: &mut String, instance: &ServiceInstance) {
+    key.clear();
+    key.push_str(&instance.name);
+    key.push('\0');
+    key.push_str(&instance.addr);
 }
 
 fn duration_nanos(duration: Duration) -> u64 {
@@ -570,6 +601,24 @@ mod tests {
                 fast.addr
             );
         }
+    }
+
+    #[test]
+    fn borrowed_candidates_keep_distinct_services_and_monotonic_last_seen() {
+        let balancer = EwmaP2cBalancer::new(EwmaP2cConfig {
+            stale_after: Duration::from_nanos(10),
+            ..Default::default()
+        });
+        let a = ServiceInstance::new("long-service-name", "same-address");
+        let b = ServiceInstance::new("b", "same-address");
+        balancer.sync_candidates(&[&a, &b], 100);
+        balancer.sync_candidates(&[&b], 50);
+        balancer.synchronize(&[], 110);
+        assert_eq!(balancer.state_len(), 2);
+        assert!(balancer.snapshot(&a).is_some());
+        assert!(balancer.snapshot(&b).is_some());
+        balancer.synchronize(&[], 111);
+        assert_eq!(balancer.state_len(), 0);
     }
 
     #[test]

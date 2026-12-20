@@ -52,6 +52,6 @@ hyper = { workspace = true, features = ["client", "http2"] }
 prost-types = "0.14"
 protox = "0.10"
 rcgen.workspace = true
-roze-grpc = { path = "../roze-grpc" }
+roze-grpc = { path = "../roze-grpc", default-features = false }
 tempfile.workspace = true
 tonic-health.workspace = true

@@ -4,13 +4,17 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["build"]
+build = ["dep:tonic-prost-build"]
+
 [dependencies]
 anyhow.workspace = true
 http.workspace = true
 roze-context = { path = "../roze-context" }
 roze-trace = { path = "../roze-trace" }
 tonic.workspace = true
-tonic-prost-build.workspace = true
+tonic-prost-build = { workspace = true, optional = true }
 tower.workspace = true
 
 [dev-dependencies]

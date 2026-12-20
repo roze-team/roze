@@ -720,9 +720,8 @@ mod tests {
         assert!(ShardRouter::new("tenant/42", [ShardId::new("shard-00").unwrap()]).is_err());
     }
 
-    #[tokio::test]
-    async fn transaction_is_pinned_to_one_resolved_shard() {
-        let config = DatabaseConfig {
+    fn single_connection_config() -> DatabaseConfig {
+        DatabaseConfig {
             mode: DatabaseMode::Direct,
             url: "sqlite::memory:".to_string(),
             replicas: Vec::new(),
@@ -734,7 +733,45 @@ mod tests {
             idle_timeout_secs: 30,
             sqlx_logging: false,
             slow_query_threshold_ms: 1_000,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_pool_respects_request_deadlines_and_recovers() {
+        let db = connect(&single_connection_config()).await.unwrap();
+        let held = db.begin().await.unwrap();
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let db = db.clone();
+            waiters.spawn(async move {
+                let ctx =
+                    roze_context::Context::background().with_timeout(Duration::from_millis(50));
+                let error = query_with_context(&ctx, db.execute_unprepared("SELECT 1"))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("database query interrupted"),
+                    "{error}"
+                );
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(result) = waiters.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .expect("queued requests should exit before the pool timeout");
+        held.rollback().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), db.execute_unprepared("SELECT 1"))
+            .await
+            .expect("cancelled requests must not retain the connection")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transaction_is_pinned_to_one_resolved_shard() {
+        let config = single_connection_config();
         let mut shards = BTreeMap::new();
         for shard in ["shard-00", "shard-01"] {
             shards.insert(

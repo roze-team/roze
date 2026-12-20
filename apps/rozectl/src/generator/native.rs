@@ -531,7 +531,7 @@ spec:
         prometheus.io/path: "/metrics"
         prometheus.io/port: "{port}"
 {env_config_checksum}    spec:
-{service_account_name}      terminationGracePeriodSeconds: 30
+{service_account_name}      terminationGracePeriodSeconds: 75
       automountServiceAccountToken: false
 {image_pull_secrets}      securityContext:
         runAsNonRoot: true
@@ -931,7 +931,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ default (include "roze.fullname" .) .Values.serviceAccount.name }}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 75
       automountServiceAccountToken: false
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
@@ -2304,6 +2304,7 @@ service Inventory { rpc Put(stream common.Item) returns (common.Item); }
         assert!(rendered.contains("whenUnsatisfiable: ScheduleAnyway"));
         assert!(rendered.contains("preStop:"));
         assert!(rendered.contains("sleep 5"));
+        assert!(rendered.contains("terminationGracePeriodSeconds: 75"));
         assert!(rendered.contains("kind: Service"));
         assert!(rendered.contains("kind: HorizontalPodAutoscaler"));
         assert!(rendered.contains("kind: ConfigMap"));
@@ -2411,6 +2412,7 @@ service Inventory { rpc Put(stream common.Item) returns (common.Item); }
         assert!(render_helm_deployment().contains("topologySpreadConstraints:"));
         assert!(render_helm_deployment().contains("preStop:"));
         assert!(render_helm_deployment().contains("sleep 5"));
+        assert!(render_helm_deployment().contains("terminationGracePeriodSeconds: 75"));
         assert!(render_helm_network_policy().contains("- Egress"));
         assert!(render_helm_network_policy().contains("port: 443"));
         assert!(values.contains("podDisruptionBudget:\n  minAvailable: 1"));

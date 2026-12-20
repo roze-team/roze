@@ -564,32 +564,34 @@ impl ServiceGroup {
         }
 
         let mut tasks = spawn_services(&self.services, &self.service_shutdown_listener);
-        let mut errors = run_lifecycle_hooks(
-            &self.services,
-            LifecycleHook::Ready,
-            self.config.startup_timeout,
-        )
-        .await;
+        tokio::pin!(shutdown);
+        let startup = tokio::select! {
+            biased;
+            _ = &mut shutdown => None,
+            _ = self.shutdown_request_listener.clone().wait() => None,
+            errors = run_lifecycle_hooks(
+                &self.services,
+                LifecycleHook::Ready,
+                self.config.startup_timeout,
+            ) => Some(errors),
+        };
+        let interrupted = startup.is_none();
+        let mut errors = startup.unwrap_or_default();
         if !errors.is_empty() {
             self.lifecycle.mark(LifecyclePhase::Failed);
-            self.service_shutdown.trigger();
-            stop_services(&self.services, self.config.shutdown_timeout, &mut errors).await;
-            wait_for_tasks(
-                &mut tasks,
-                self.services.len(),
-                self.config.shutdown_timeout,
-                &mut errors,
-            )
-            .await;
+            self.shutdown_services(&mut tasks, &mut errors).await;
             let failure = errors.join("; ");
             *self.failure.lock().expect("service failure lock") = Some(failure.clone());
             return Err(anyhow::anyhow!(failure));
         }
-        self.lifecycle.mark(LifecyclePhase::Ready);
+        self.lifecycle.mark(if interrupted {
+            LifecyclePhase::Draining
+        } else {
+            LifecyclePhase::Ready
+        });
         let mut active = self.services.len();
-        tokio::pin!(shutdown);
 
-        while active > 0 {
+        while !interrupted && active > 0 {
             tokio::select! {
                 _ = &mut shutdown => {
                     tracing::info!(event = "service.lifecycle.draining", source = "external_signal", "service group draining");
@@ -625,15 +627,7 @@ impl ServiceGroup {
                 )
                 .await,
             );
-            self.service_shutdown.trigger();
-            stop_services(&self.services, self.config.shutdown_timeout, &mut errors).await;
-            wait_for_tasks(
-                &mut tasks,
-                active,
-                self.config.shutdown_timeout,
-                &mut errors,
-            )
-            .await;
+            self.shutdown_services(&mut tasks, &mut errors).await;
         }
 
         if errors.is_empty() {
@@ -645,6 +639,20 @@ impl ServiceGroup {
             *self.failure.lock().expect("service failure lock") = Some(failure.clone());
             Err(anyhow::anyhow!(failure))
         }
+    }
+    async fn shutdown_services(
+        &self,
+        tasks: &mut JoinSet<ServiceTaskExit>,
+        errors: &mut Vec<String>,
+    ) {
+        let started = tokio::time::Instant::now();
+        self.service_shutdown.trigger();
+        stop_services(&self.services, self.config.shutdown_timeout, errors).await;
+        let remaining = self
+            .config
+            .shutdown_timeout
+            .saturating_sub(started.elapsed());
+        wait_for_tasks(tasks, tasks.len(), remaining, errors).await;
     }
 }
 
@@ -937,6 +945,72 @@ mod tests {
             .expect("shutdown should be clean");
         assert!(stopped.load(Ordering::SeqCst));
         assert_eq!(handle.phase(), LifecyclePhase::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_readiness_and_shares_stop_budget() {
+        struct SlowService {
+            starting: Arc<tokio::sync::Notify>,
+            drained: AtomicBool,
+        }
+
+        impl RuntimeService for SlowService {
+            fn name(&self) -> &str {
+                "slow"
+            }
+
+            fn start(&self, _: ShutdownListener) -> ServiceFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+
+            fn ready(&self) -> ServiceFuture<'_> {
+                Box::pin(async {
+                    self.starting.notify_one();
+                    std::future::pending().await
+                })
+            }
+
+            fn drain(&self) -> ServiceFuture<'_> {
+                Box::pin(async {
+                    self.drained.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+
+            fn stop(&self) -> ServiceFuture<'_> {
+                Box::pin(async {
+                    assert!(self.drained.load(Ordering::SeqCst));
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    Ok(())
+                })
+            }
+        }
+
+        for external in [true, false] {
+            let starting = Arc::new(tokio::sync::Notify::new());
+            let mut group = ServiceGroup::new();
+            let handle = group.handle();
+            group.add(SlowService {
+                starting: starting.clone(),
+                drained: AtomicBool::new(false),
+            });
+            let (signal, listener) = channel();
+            let join = tokio::spawn(group.start_with_shutdown(listener.wait()));
+            starting.notified().await;
+            let start = tokio::time::Instant::now();
+            if external {
+                signal.trigger();
+            } else {
+                handle.shutdown();
+            }
+            let error = join.await.unwrap().unwrap_err().to_string();
+            assert!(
+                error.starts_with("service group tasks timed out"),
+                "{error}"
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(30));
+            assert_eq!(handle.phase(), LifecyclePhase::Failed);
+        }
     }
 
     #[tokio::test]

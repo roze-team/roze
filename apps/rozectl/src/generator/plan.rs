@@ -50,6 +50,7 @@ pub(super) struct GenerationPlan {
     workspace: PathBuf,
     staged: PathBuf,
     original: Option<ProjectSnapshot>,
+    preserve_line_endings: bool,
     preserve_workspace: bool,
     _lock: ProjectLock,
 }
@@ -116,12 +117,12 @@ impl GenerationPlan {
             workspace,
             staged,
             original: None,
+            preserve_line_endings: project_mode == Some(GenerateMode::Update),
             preserve_workspace: false,
             _lock: lock,
         };
         if plan.target.exists() {
-            copy_project(&plan.target, &plan.staged)?;
-            plan.original = Some(read_project(&plan.staged)?);
+            plan.original = Some(copy_project(&plan.target, &plan.staged)?);
         } else {
             fs::create_dir_all(&plan.staged)
                 .with_context(|| format!("failed to create {}", plan.staged.display()))?;
@@ -201,6 +202,29 @@ impl GenerationPlan {
                 "generation path changed or contains unmanaged entries: {}",
                 target.display()
             );
+        }
+        // Cargo watches these inputs. A Windows checkout may differ from the
+        // renderer only by CRLF. Keep the original file and modification time.
+        if self.preserve_line_endings
+            && matches!(
+                change.path.extension().and_then(|ext| ext.to_str()),
+                Some("rs" | "proto")
+            )
+            && matches!(change.before, Some(Entry::File(_)))
+            && matches!(change.after, Some(Entry::File(_)))
+        {
+            let current = fs::read(&target)?;
+            let generated = fs::read(self.staged.join(&change.path))?;
+            if let (Ok(current), Ok(generated)) = (
+                std::str::from_utf8(&current),
+                std::str::from_utf8(&generated),
+            ) {
+                if current.ends_with('\n') == generated.ends_with('\n')
+                    && current.lines().eq(generated.lines())
+                {
+                    return Ok(());
+                }
+            }
         }
         if change.before.is_some() {
             let saved = backup.join(&change.path);
@@ -286,7 +310,8 @@ fn collect_changes<'a>(
     }
 }
 
-fn copy_project(source: &Path, destination: &Path) -> anyhow::Result<()> {
+fn copy_project(source: &Path, destination: &Path) -> anyhow::Result<ProjectSnapshot> {
+    let mut snapshot = ProjectSnapshot::new();
     fs::create_dir_all(destination)
         .with_context(|| format!("failed to create {}", destination.display()))?;
     for entry in
@@ -299,15 +324,19 @@ fn copy_project(source: &Path, destination: &Path) -> anyhow::Result<()> {
         }
         let next = destination.join(entry.file_name());
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_project(&path, &next)?;
+        let copied = if file_type.is_dir() {
+            Entry::Directory(copy_project(&path, &next)?)
         } else if file_type.is_file() {
             fs::copy(&path, &next).with_context(|| {
                 format!("failed to copy {} to {}", path.display(), next.display())
             })?;
-        }
+            read_entry(&next, file_type)?
+        } else {
+            continue;
+        };
+        snapshot.insert(entry.file_name(), copied);
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 fn read_project(path: &Path) -> anyhow::Result<ProjectSnapshot> {
@@ -430,6 +459,36 @@ mod tests {
         );
         assert!(!target.join("new.txt").exists());
         fs::remove_dir_all(target).expect("remove target");
+    }
+
+    #[test]
+    fn update_skips_only_line_ending_changes_to_cargo_inputs() {
+        let target = temp_target("rozectl-plan-newlines");
+        let paths = [
+            "proto/service.proto",
+            "src/logic/mod.rs",
+            "src/client/mod.rs",
+            "src/types/mod.rs",
+        ];
+        for path in paths {
+            fs::create_dir_all(target.join(path).parent().unwrap()).unwrap();
+            fs::write(target.join(path), "original\r\n").unwrap();
+        }
+        for (content, expected) in [
+            ("original\n", "original\r\n"),
+            ("original", "original"),
+            ("changed\n", "changed\n"),
+        ] {
+            let plan = GenerationPlan::prepare(&target, GenerateMode::Update).unwrap();
+            for path in paths {
+                fs::write(plan.staged().join(path), content).unwrap();
+            }
+            plan.commit().unwrap();
+            for path in paths {
+                assert_eq!(fs::read_to_string(target.join(path)).unwrap(), expected);
+            }
+        }
+        fs::remove_dir_all(target).unwrap();
     }
 
     #[test]

@@ -10,6 +10,31 @@ use std::{future::Future, net::SocketAddr, pin::Pin};
 type BoxFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, Infallible>> + Send>>;
 
 #[test]
+#[ignore = "microbenchmark: run with scripts/hot-path-bench.mjs"]
+fn bench_route_match() {
+    let router = Router::new()
+        .get("/healthz", || async { "ok" })
+        .get("/teams/{team}/users/{id}", || async { "ok" });
+    for (case, uri) in [
+        ("static", "/healthz"),
+        ("params", "/teams/roze/users/123"),
+        ("escaped", "/teams/a%20b/users/%E4%B8%AD"),
+    ] {
+        let (mut parts, _) = Request::builder().uri(uri).body(()).unwrap().into_parts();
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let start = std::time::Instant::now();
+            for _ in 0..20_000 {
+                std::hint::black_box(router.inner.path_router.match_service(&mut parts).unwrap());
+            }
+            samples.push(start.elapsed().as_nanos() / 20_000);
+        }
+        samples.sort_unstable();
+        println!("hot_path http_{case} {}", samples[5]);
+    }
+}
+
+#[test]
 fn router_service_types_preserve_tower_bounds() {
     fn assert_service<T>()
     where

@@ -911,7 +911,12 @@ fn merge_stream_cargo_toml(
         }
     }
 
-    normalize_workspace_dependency_document(&mut document, workspace_root, explicit_manifest)?;
+    normalize_workspace_dependency_document(
+        &mut document,
+        workspace_root,
+        explicit_manifest,
+        false,
+    )?;
     Ok(document.to_string())
 }
 
@@ -4490,21 +4495,8 @@ fn write_cargo_toml_with_rpc_clients(
     let generated_build_dependencies = generated_document
         .get("build-dependencies")
         .and_then(toml_edit::Item::as_table);
-    if options.dependency_source == DependencySource::Path {
-        if let (Some(existing), Some(generated)) = (
-            document
-                .get_mut("build-dependencies")
-                .and_then(toml_edit::Item::as_table_mut),
-            generated_build_dependencies,
-        ) {
-            for (name, dependency) in generated {
-                if name.starts_with("roze-")
-                    && existing.get(name).and_then(git_url) == Some(ROZE_GIT_URL)
-                {
-                    existing.insert(name, dependency.clone());
-                }
-            }
-        }
+    if kind == ProjectKind::Rpc {
+        remove_legacy_grpc_build_dependency(&mut document, out);
     }
     let generated_validator = generated_dependencies.get("validator").cloned();
     let fallback_roze_dependency = workspace_roze_dependency(workspace_root.as_deref())?
@@ -4582,10 +4574,41 @@ fn write_cargo_toml_with_rpc_clients(
         &mut document,
         workspace_root.as_deref(),
         &explicit_manifest,
+        false,
     )?;
 
     fs::write(&path, document.to_string())
         .with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn remove_legacy_grpc_build_dependency(document: &mut toml_edit::DocumentMut, out: &Path) {
+    let Some(build) = document
+        .get_mut("build-dependencies")
+        .and_then(toml_edit::Item::as_table_mut)
+    else {
+        return;
+    };
+    let Some(dep) = build
+        .get("roze-grpc")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return;
+    };
+    // Only migrate the stock script and dependency forms emitted by older generators.
+    let managed = (dep.len() == 1
+        && (dep.get("workspace").and_then(toml_edit::Item::as_bool) == Some(true)
+            || dep
+                .get("path")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|p| p.ends_with("/roze-grpc"))))
+        || (dep.get("git").and_then(toml_edit::Item::as_str) == Some(ROZE_GIT_URL)
+            && dep.iter().all(|(key, _)| matches!(key, "git" | "rev")));
+    if managed
+        && fs::read_to_string(out.join("build.rs"))
+            .is_ok_and(|source| source.replace("\r\n", "\n").trim() == LEGACY_RPC_BUILD.trim())
+    {
+        build.remove("roze-grpc");
+    }
 }
 
 fn merge_missing_dependencies(target: &mut toml_edit::Table, generated: &toml_edit::Table) {
@@ -4891,6 +4914,7 @@ fn normalize_generated_workspace_dependencies(
         &mut document,
         Some(workspace_root),
         explicit_manifest,
+        true,
     )?;
     *manifest = document.to_string();
     Ok(())
@@ -4900,6 +4924,7 @@ fn normalize_workspace_dependency_document(
     document: &mut toml_edit::DocumentMut,
     workspace_root: Option<&Path>,
     explicit_manifest: &str,
+    generated: bool,
 ) -> anyhow::Result<()> {
     let Some(workspace_root) = workspace_root else {
         return Ok(());
@@ -4918,6 +4943,9 @@ fn normalize_workspace_dependency_document(
         .parse::<toml_edit::DocumentMut>()
         .context("failed to parse explicit generated Cargo.toml")?;
 
+    // Inherit a matching workspace feature policy only for new entries.
+    // Existing package overrides and excluded standalone projects stay local.
+    let inherit = generated && !document.contains_key("workspace");
     for section in ["dependencies", "build-dependencies"] {
         let Some(explicit_dependencies) = explicit_document
             .get(section)
@@ -4931,26 +4959,29 @@ fn normalize_workspace_dependency_document(
         else {
             continue;
         };
-        let missing = explicit_dependencies
-            .iter()
-            .filter_map(|(name, _)| {
-                dependencies
-                    .get(name)
-                    .filter(|item| dependency_uses_workspace(item))
-                    .filter(|_| {
-                        workspace_dependencies.is_none_or(|workspace| !workspace.contains_key(name))
-                    })
-                    .map(|_| name.to_string())
-            })
-            .collect::<Vec<_>>();
-        for name in missing {
-            dependencies.insert(
-                &name,
-                explicit_dependencies
-                    .get(&name)
-                    .expect("managed explicit dependency exists")
-                    .clone(),
-            );
+        for (name, explicit) in explicit_dependencies {
+            let Some(item) = dependencies.get_mut(name) else {
+                continue;
+            };
+            let Some(shared) = workspace_dependencies.and_then(|table| table.get(name)) else {
+                if dependency_uses_workspace(item) {
+                    *item = explicit.clone();
+                }
+                continue;
+            };
+            if inherit
+                && matches!(name, "roze-grpc" | "roze-transaction-sql")
+                && git_pin(item).is_some()
+                && git_pin(item) == git_pin(shared)
+                && shared
+                    .get("default-features")
+                    .and_then(toml_edit::Item::as_bool)
+                    == Some(false)
+            {
+                let mut dependency = toml_edit::InlineTable::new();
+                dependency.insert("workspace", true.into());
+                *item = toml_edit::value(dependency);
+            }
         }
     }
     Ok(())
@@ -5317,15 +5348,6 @@ fn cargo_toml(
     out: &Path,
     cargo_options: CargoTemplateOptions<'_>,
 ) -> String {
-    let standalone_rpc_build_dependencies = match dependency_source {
-        DependencySource::Git => format!(
-            "protoc-bin-vendored = \"3\"\nroze-grpc = {{ git = \"{ROZE_GIT_URL}\", rev = \"{ROZE_GIT_REV}\" }}\ntonic-prost-build = \"0.14.6\""
-        ),
-        DependencySource::Path => format!(
-            "protoc-bin-vendored = \"3\"\nroze-grpc = {{ path = \"{}/roze-grpc\" }}\ntonic-prost-build = \"0.14.6\"",
-            local_crates_prefix.expect("local crates prefix")
-        ),
-    };
     let roze_dependencies = roze_dependencies(
         dependency_source,
         local_crates_prefix,
@@ -5399,10 +5421,9 @@ veil = { version = "0.3.0", default-features = false }"#
             },
             if in_workspace {
                 r#"protoc-bin-vendored.workspace = true
-roze-grpc.workspace = true
 tonic-prost-build.workspace = true"#
             } else {
-                standalone_rpc_build_dependencies.as_str()
+                "protoc-bin-vendored = \"3\"\ntonic-prost-build = \"0.14.6\""
             },
         ),
     };
@@ -11517,12 +11538,26 @@ fn interface_governance_yaml(spec: &ApiSpec, kind: ProjectKind) -> String {
     out
 }
 
+const LEGACY_RPC_BUILD: &str = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let protoc = protoc_bin_vendored::protoc_bin_path()?;
+    std::env::set_var("PROTOC", protoc);
+
+    roze_grpc::build::compile(&["proto/service.proto"], &["proto"])?;
+
+    println!("cargo:rerun-if-changed=proto/service.proto");
+    Ok(())
+}
+"#;
+
 fn build_rs() -> String {
     r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
     std::env::set_var("PROTOC", protoc);
 
-    roze_grpc::build::compile(&["proto/service.proto"], &["proto"])?;
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&["proto/service.proto"], &["proto"])?;
 
     println!("cargo:rerun-if-changed=proto/service.proto");
     Ok(())
@@ -15282,9 +15317,56 @@ roze-config.workspace = true
         let expected =
             format!(r#"roze-grpc = {{ git = "{ROZE_GIT_URL}", rev = "{ROZE_GIT_REV}" }}"#);
         assert!(cargo.contains(&expected));
-        assert_eq!(cargo.matches(&expected).count(), 2);
+        assert_eq!(cargo.matches(&expected).count(), 1);
+        assert!(cargo.contains("tonic-prost-build = \"0.14.6\""));
+        assert!(!cargo
+            .split_once("[build-dependencies]")
+            .unwrap()
+            .1
+            .contains("roze-grpc"));
         assert!(cargo.contains("rev ="));
         assert!(!cargo.contains(".workspace = true"));
+    }
+
+    #[test]
+    fn rpc_build_migration_preserves_custom_dependencies_and_runtime() {
+        let root = temp_test_root("rpc-build-migration");
+        fs::create_dir_all(&root).unwrap();
+        for (line, managed) in [
+            ("roze-grpc.workspace = true", true),
+            ("roze-grpc = { path = \"../../crates/roze-grpc\" }", true),
+            (
+                "roze-grpc = { git = \"https://github.com/roze-team/roze.git\", rev = \"abc\" }",
+                true,
+            ),
+            (
+                "roze-grpc = { workspace = true, features = [\"custom\"] }",
+                false,
+            ),
+            ("roze-grpc = { path = \"../custom\" }", false),
+        ] {
+            let mut doc = format!(
+                "[dependencies]\nroze-grpc.workspace = true\n[build-dependencies]\n{line}\n"
+            )
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+            fs::write(root.join("build.rs"), "// custom").unwrap();
+            remove_legacy_grpc_build_dependency(&mut doc, &root);
+            assert!(doc["build-dependencies"].get("roze-grpc").is_some());
+            fs::write(
+                root.join("build.rs"),
+                LEGACY_RPC_BUILD.replace('\n', "\r\n"),
+            )
+            .unwrap();
+            remove_legacy_grpc_build_dependency(&mut doc, &root);
+            assert_eq!(
+                doc["build-dependencies"].get("roze-grpc").is_none(),
+                managed,
+                "{line}"
+            );
+            assert!(doc["dependencies"].get("roze-grpc").is_some());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -19003,6 +19085,40 @@ pub async fn create_aftersales(ctx: ServiceContext, request_ctx: roze_context::C
         );
 
         fs::remove_dir_all(root).expect("remove standalone project");
+    }
+
+    #[test]
+    fn generated_workspace_features_respect_pins_and_existing_overrides() {
+        let root = temp_test_root("workspace-feature-policy");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = r#"[dependencies]
+roze-grpc = { git = "https://github.com/roze-team/roze.git", rev = "same" }
+roze-transaction-sql = { git = "https://github.com/roze-team/roze.git", rev = "other" }
+"#;
+        fs::write(
+            root.join("Cargo.toml"),
+            manifest
+                .replace("[dependencies]", "[workspace.dependencies]")
+                .replace("other", "same")
+                .replace(" }", ", default-features = false }"),
+        )
+        .unwrap();
+        for (generated, standalone) in [(true, false), (false, false), (true, true)] {
+            let mut doc = manifest.parse::<toml_edit::DocumentMut>().unwrap();
+            if standalone {
+                doc["workspace"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            normalize_workspace_dependency_document(&mut doc, Some(&root), manifest, generated)
+                .unwrap();
+            assert_eq!(
+                dependency_uses_workspace(&doc["dependencies"]["roze-grpc"]),
+                generated && !standalone
+            );
+            assert!(!dependency_uses_workspace(
+                &doc["dependencies"]["roze-transaction-sql"]
+            ));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

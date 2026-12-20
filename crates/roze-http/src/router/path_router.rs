@@ -197,12 +197,7 @@ impl PathRouter {
             return None;
         };
 
-        let route_params = RouteParams::from_pairs(
-            matched
-                .params
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string())),
-        );
+        let route_params = RouteParams::from_pairs(matched.params.iter());
         parts.extensions.insert(route_params);
 
         let group = &self.route_groups[*matched.value];

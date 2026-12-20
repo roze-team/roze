@@ -226,6 +226,14 @@ On Unix, `ServiceGroup::start()` listens for SIGTERM and Ctrl+C. Callers of
 services with the updated runtime and make sure the RPC process receives
 the container stop signal (use an exec-form entrypoint).
 
+Shutdown can interrupt pending readiness hooks. Hooks must tolerate cancellation
+and drain partially initialized services. The default drain budget is 30 seconds.
+Stop hooks and remaining service tasks then share a single 30-second budget,
+including when startup fails. Generated Kubernetes and Helm deployments allow
+75 seconds in total (5 seconds for preStop, 60 for the runtime and 10 for margin).
+Update existing manifests separately and increase the grace period if you raise
+either runtime timeout. The workspace CI job runs the Docker regression below.
+
 Run `python3 scripts/rpc-sigterm-smoke.py` on Linux amd64 with glibc, a local
 Docker daemon, cached Cargo dependencies, and the local images
 `rust:1.98-bookworm` and `quay.io/coreos/etcd:v3.5.15`. The script generates a

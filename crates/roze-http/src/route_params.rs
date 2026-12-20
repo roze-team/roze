@@ -11,29 +11,27 @@ enum RouteParamsInner {
 
 impl Default for RouteParams {
     fn default() -> Self {
-        Self(Arc::new(RouteParamsInner::Params(Vec::new())))
+        static EMPTY: std::sync::LazyLock<RouteParams> = std::sync::LazyLock::new(|| {
+            RouteParams(Arc::new(RouteParamsInner::Params(Vec::new())))
+        });
+        EMPTY.clone()
     }
 }
 
 impl RouteParams {
-    pub(crate) fn from_pairs<I>(pairs: I) -> Self
+    pub(crate) fn from_pairs<I, K, V>(pairs: I) -> Self
     where
-        I: IntoIterator<Item = (String, String)>,
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
     {
         let params = pairs
             .into_iter()
-            .map(|(key, value)| {
-                let key = percent_encoding::percent_decode_str(&key)
-                    .decode_utf8()
-                    .map_err(|error| error.to_string())?;
-                let value = percent_encoding::percent_decode_str(&value)
-                    .decode_utf8()
-                    .map_err(|error| error.to_string())?;
-                Ok((key.into_owned(), value.into_owned()))
-            })
+            .map(|(key, value)| Ok((decode(key.as_ref())?, decode(value.as_ref())?)))
             .collect::<Result<Vec<_>, _>>();
 
         match params {
+            Ok(params) if params.is_empty() => Self::default(),
             Ok(params) => Self(Arc::new(RouteParamsInner::Params(params))),
             Err(error) => Self(Arc::new(RouteParamsInner::InvalidUtf8(error))),
         }
@@ -75,5 +73,31 @@ impl RouteParams {
     #[cfg(test)]
     pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn decode(raw: &str) -> Result<String, String> {
+    if !raw.as_bytes().contains(&b'%') {
+        return Ok(raw.to_owned());
+    }
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map(|value| value.into_owned())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_routes_share_storage_and_borrowed_params_decode_once() {
+        let empty = RouteParams::from_pairs(std::iter::empty::<(&str, &str)>());
+        assert!(empty.shares_storage_with(&RouteParams::default()));
+        let params = RouteParams::from_pairs([("%69d", "a%252Fb+c"), ("name", "中文")]);
+        assert_eq!(params.get("id"), Some("a%2Fb+c"));
+        assert_eq!(params.get("name"), Some("中文"));
+        assert!(RouteParams::from_pairs([("id", "%FF")]).validate().is_err());
+        assert!(RouteParams::from_pairs([("%FF", "ok")]).validate().is_err());
     }
 }

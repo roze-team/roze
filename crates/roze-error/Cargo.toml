@@ -9,5 +9,5 @@ http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-roze-grpc = { path = "../roze-grpc" }
+roze-grpc = { path = "../roze-grpc", default-features = false }
 thiserror.workspace = true

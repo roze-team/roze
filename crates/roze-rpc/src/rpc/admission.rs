@@ -3,7 +3,10 @@
 use super::{AttemptLease, AttemptOutcome, EwmaP2cBalancer, ServiceInstance, Status};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -18,11 +21,12 @@ tokio::task_local! {
 #[derive(Default)]
 pub(crate) struct Admission {
     nodes: Mutex<HashMap<String, Node>>,
+    next_generation: AtomicU64,
     zone: Option<String>,
 }
 
 struct Node {
-    generation: Instant,
+    generation: u64,
     born: Instant,
     active: usize,
     limit: usize,
@@ -33,9 +37,9 @@ struct Node {
 }
 
 impl Node {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, generation: u64) -> Self {
         Self {
-            generation: now,
+            generation,
             born: now,
             active: 0,
             limit: 64,
@@ -93,7 +97,7 @@ impl Node {
 
 pub(crate) struct Reservation {
     owner: Arc<Admission>,
-    born: Instant,
+    generation: u64,
     probe: bool,
 }
 
@@ -108,7 +112,8 @@ impl std::fmt::Debug for Reservation {
 impl Reservation {
     pub(crate) fn finish(self, addr: &str, outcome: AttemptOutcome) {
         let mut nodes = self.owner.nodes.lock().expect("RPC admission lock");
-        if let Some(node) = nodes.get_mut(addr).filter(|n| n.generation == self.born) {
+        let generation = self.generation;
+        if let Some(node) = nodes.get_mut(addr).filter(|n| n.generation == generation) {
             let previous = node.opened;
             node.release(self.probe, outcome, Instant::now());
             if let Some(opened) = node.opened.filter(|_| node.opened != previous) {
@@ -118,7 +123,7 @@ impl Reservation {
                     runtime.spawn(async move {
                         tokio::time::sleep(OPEN).await;
                         let Some(owner) = owner.upgrade() else { return };
-                        owner.probe(addr, opened).await;
+                        owner.probe(addr, generation, opened).await;
                     });
                 }
             }
@@ -129,13 +134,13 @@ impl Reservation {
 impl Admission {
     // One bounded health check per trip. If the peer has no health service,
     // the next business request can still take the half-open permit.
-    async fn probe(&self, addr: String, opened: Instant) {
+    async fn probe(&self, addr: String, generation: u64, opened: Instant) {
         {
             let mut nodes = self.nodes.lock().expect("RPC admission lock");
             let Some(node) = nodes.get_mut(&addr) else {
                 return;
             };
-            if node.opened != Some(opened) || node.probing {
+            if node.generation != generation || node.opened != Some(opened) || node.probing {
                 return;
             }
             node.probing = true;
@@ -152,7 +157,7 @@ impl Admission {
         let mut nodes = self.nodes.lock().expect("RPC admission lock");
         if let Some(node) = nodes
             .get_mut(&addr)
-            .filter(|node| node.opened == Some(opened))
+            .filter(|node| node.generation == generation && node.opened == Some(opened))
         {
             node.release(
                 true,
@@ -200,17 +205,21 @@ impl Admission {
     ) -> Result<AttemptLease, Status> {
         let mut nodes = self.nodes.lock().expect("RPC admission lock");
         let now = Instant::now();
-        let mut candidates = Vec::new();
+        let mut candidates = Vec::with_capacity(all.len());
         let mut saturated = false;
         for i in all {
             if !eligible(i) {
                 continue;
             }
-            let node = nodes
-                .entry(i.addr.clone())
-                .or_insert_with(|| Node::new(now));
+            let node = match nodes.get(&i.addr) {
+                Some(node) => node,
+                // An address can disappear and return within one clock tick.
+                None => nodes.entry(i.addr.clone()).or_insert_with(|| {
+                    Node::new(now, self.next_generation.fetch_add(1, Ordering::Relaxed))
+                }),
+            };
             if node.available(now) {
-                candidates.push(i.clone());
+                candidates.push(i);
             } else if node.opened.is_none() {
                 saturated = true;
             }
@@ -245,7 +254,7 @@ impl Admission {
             candidates.truncate(1);
         }
         let mut lease = balancer
-            .pick_tracked(&candidates)
+            .pick_candidates(&candidates)
             .ok_or_else(|| Status::unavailable("no available RPC instances"))?;
         let addr = &lease.instance().addr;
         let _ = PREVIOUS.try_with(|last| last.replace(Some(addr.clone())));
@@ -254,7 +263,7 @@ impl Admission {
         node.probing = node.opened.is_some();
         lease.reservation = Some(Reservation {
             owner: self.clone(),
-            born: node.generation,
+            generation: node.generation,
             probe: node.probing,
         });
         Ok(lease)
@@ -309,6 +318,24 @@ mod tests {
             assert_eq!(a.acquire(&all, &b).unwrap().instance().addr, "remote");
             probe.finish(outcome);
         }
+        assert_eq!(a.acquire(&all, &b).unwrap().instance().addr, "local");
+    }
+
+    #[test]
+    fn reregistered_address_is_isolated_from_stale_timeouts() {
+        let (a, all, b) = fixture();
+        let old: Vec<_> = (0..3).map(|_| a.acquire(&all, &b).unwrap()).collect();
+        a.prune(&["remote"].into_iter().collect());
+        let current = a.acquire(&all, &b).unwrap();
+        for lease in old {
+            lease.finish(AttemptOutcome::Timeout);
+        }
+        {
+            let nodes = a.nodes.lock().unwrap();
+            assert_eq!(nodes["local"].active, 1);
+            assert_eq!(nodes["local"].failures, 0);
+        }
+        current.finish(AttemptOutcome::Success);
         assert_eq!(a.acquire(&all, &b).unwrap().instance().addr, "local");
     }
 

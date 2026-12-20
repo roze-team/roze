@@ -3,6 +3,8 @@ name: workspace
 on:
   push:
     paths:
+      - "scripts/rpc-sigterm-smoke.py"
+      - "benchmarks/competitive/contracts/competitive.proto"
       - "crates/**"
       - "apps/**"
       - "Cargo.toml"
@@ -10,6 +12,8 @@ on:
       - ".github/workflows/workspace.yml"
   pull_request:
     paths:
+      - "scripts/rpc-sigterm-smoke.py"
+      - "benchmarks/competitive/contracts/competitive.proto"
       - "crates/**"
       - "apps/**"
       - "Cargo.toml"
@@ -40,8 +44,26 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      - name: Check runtime dependencies without optional adapters
+        run: |
+          cargo test --locked --no-default-features -p roze-grpc -p roze-transaction-sql --lib
+          cargo tree --locked --no-default-features -p roze-grpc -p roze-transaction-sql -p roze-rpc -p roze-gateway --edges normal --prefix none > target/runtime-dependencies.txt
+          if grep -E '^(tonic-prost-build|mysql_async|toasty) v' target/runtime-dependencies.txt; then
+            echo "Unexpected optional dependency in runtime graph"
+            exit 1
+          fi
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo check
         run: cargo check --workspace
+
+      - name: Verify RPC withdrawal and in-flight requests on SIGTERM
+        timeout-minutes: 20
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          docker pull rust:1.98-bookworm
+          docker pull quay.io/coreos/etcd:v3.5.15
+          python3 scripts/rpc-sigterm-smoke.py

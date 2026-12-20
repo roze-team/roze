@@ -16,6 +16,7 @@ pub mod transport {
     pub use tonic::{Code, Request, Response, Status};
 }
 
+#[cfg(feature = "build")]
 pub mod build {
     use std::{error::Error, path::Path};
 

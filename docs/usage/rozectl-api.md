@@ -742,7 +742,12 @@ Generated REST and RPC `ServiceContext` values expose
 store. `ServiceContext::sql_outbox()` exposes the concrete adapter for
 `TransactionalOutbox<sea_orm::DatabaseTransaction>`, so business writes and
 outbox messages can commit atomically. The same store implements
-`TransactionalOutbox<toasty::Transaction>` for Toasty repositories.
+`TransactionalOutbox<toasty::Transaction>` with the default `toasty` feature.
+SeaORM-only workspaces can set `default-features = false` on
+`roze-transaction-sql` to omit Toasty and its separate MySQL driver.
+SeaORM still supports PostgreSQL and MySQL. Enable `features = ["toasty"]`
+on any package that uses `enqueue_with_toasty` or Toasty transactions.
+
 `run_outbox_relay` accepts concrete or `dyn roze_mq::Publisher` values, wakes on
 local enqueue notifications, backs empty polls off between `interval_ms` and
 `max_idle_interval_ms`, and drains non-empty batches without delay. Its
@@ -1746,6 +1751,26 @@ swift build --package-path clients/swift
 ```
 
 ## RPC proto generation
+
+Generated RPC build scripts use `protoc-bin-vendored` and `tonic-prost-build`
+directly. The runtime still uses `roze-grpc`. On `--update`, rozectl removes
+the redundant build dependency when it recognizes the original generated
+script and dependency declaration. Custom dependency options are retained.
+The generator owns `build.rs`. Keep application changes outside that file.
+If only CRLF and LF differ, updates keep existing Rust and Proto files
+to avoid unnecessary Cargo rebuilds. Changes to the final newline still apply.
+
+Runtime-only consumers can set `default-features = false` on `roze-grpc`.
+Older build scripts using `roze_grpc::build::compile` need the default
+`build` feature. The runtime transport types are available in both modes.
+For either adapter, declare the feature policy in `[workspace.dependencies]`.
+New generated entries inherit a workspace opt-out when the Git URL and pin
+match. Existing package overrides are preserved. Cargo combines features
+across consumers, so check the actual graph with
+`cargo tree -e features -i roze-grpc` and
+`cargo tree -e features -i roze-transaction-sql`.
+See [Cargo features and upgrades](cargo-features.md) for migration, cold
+measurements, and rollback.
 
 `rozectl rpc protoc` accepts proto3 source directly. It parses package,
 message, field, service, and `rpc` method declarations, then generates a
