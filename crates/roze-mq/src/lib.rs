@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::broadcast, task::JoinHandle};
 
@@ -436,12 +436,37 @@ pub trait MqAdmin: Send + Sync + 'static {
     async fn clear_dead_letters(&self) -> anyhow::Result<usize>;
 }
 
+#[derive(Debug, Default)]
+struct RecentKeys {
+    keys: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl RecentKeys {
+    fn remember(&mut self, key: &str) -> bool {
+        if self.keys.contains(key) {
+            return false;
+        }
+        if self.order.len() == InMemoryBroker::KEY_LIMIT {
+            let oldest = self.order.pop_front().expect("full key window");
+            self.keys.remove(&oldest);
+        }
+        let key: Arc<str> = key.into();
+        self.keys.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+}
+
+/// Process-local broker. Clones share FIFO retention windows. A key can be
+/// delivered again after eviction. Use durable storage for permanent deduplication
+/// or dead-letter archival. Limits count entries, not payload bytes.
 #[derive(Debug, Clone)]
 pub struct InMemoryBroker {
     topics: Arc<DashMap<String, broadcast::Sender<Delivery>>>,
     topic_offsets: Arc<DashMap<String, i64>>,
     dead_letters: Arc<Mutex<VecDeque<DeadLetterRecord>>>,
-    seen_idempotency_keys: Arc<DashSet<String>>,
+    seen_idempotency_keys: Arc<Mutex<RecentKeys>>,
     dead_letter_topic: Option<String>,
     max_attempts: u32,
     next_dead_letter_id: Arc<AtomicU64>,
@@ -455,12 +480,17 @@ pub struct InMemoryBroker {
 }
 
 impl InMemoryBroker {
+    /// Most recently accepted distinct keys. Duplicate hits do not extend retention.
+    pub const KEY_LIMIT: usize = 65_536;
+    /// Oldest dead letters are discarded first, without resetting lifetime counters.
+    pub const DEAD_LETTER_LIMIT: usize = 4_096;
+
     pub fn new() -> Self {
         Self {
             topics: Arc::new(DashMap::new()),
             topic_offsets: Arc::new(DashMap::new()),
             dead_letters: Arc::new(Mutex::new(VecDeque::new())),
-            seen_idempotency_keys: Arc::new(DashSet::new()),
+            seen_idempotency_keys: Arc::default(),
             dead_letter_topic: None,
             max_attempts: 3,
             next_dead_letter_id: Arc::new(AtomicU64::new(1)),
@@ -552,7 +582,11 @@ impl InMemoryBroker {
         let Some(key) = message.idempotency_key.as_deref() else {
             return false;
         };
-        let duplicate = !self.seen_idempotency_keys.insert(key.to_string());
+        let duplicate = !self
+            .seen_idempotency_keys
+            .lock()
+            .expect("broker lock poisoned")
+            .remember(key);
         if duplicate {
             self.duplicated.fetch_add(1, Ordering::SeqCst);
         }
@@ -610,10 +644,11 @@ impl InMemoryBroker {
             replay_count: 0,
             message,
         };
-        self.dead_letters
-            .lock()
-            .expect("broker lock poisoned")
-            .push_back(record);
+        let mut records = self.dead_letters.lock().expect("broker lock poisoned");
+        if records.len() == Self::DEAD_LETTER_LIMIT {
+            records.pop_front();
+        }
+        records.push_back(record);
         self.dead_lettered.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -1359,6 +1394,30 @@ mod tests {
 
         let received = rx.recv().await.expect("message");
         assert_eq!(received.message().payload["id"], 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn retention_is_fifo_and_shared_between_publishers() {
+        let broker = InMemoryBroker::with_dead_letter("dead", 1);
+        let mut rx = broker.subscribe("events").await.unwrap();
+        for i in 0..65_538 {
+            let message =
+                Message::new("events", serde_json::json!(i)).with_idempotency_key(i.to_string());
+            broker.publish(message).await.unwrap();
+            rx.recv().await.unwrap().nack().await.unwrap();
+        }
+        let records = broker.dead_letter_records();
+        assert_eq!(records.len(), 4096);
+        assert_eq!(records[0].id, 65_538 - 4096 + 1);
+        let other = broker.clone();
+        for key in ["2", "65537", "0", "0"] {
+            other
+                .publish(Message::new("events", serde_json::json!(key)).with_idempotency_key(key))
+                .await
+                .unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap().message().payload, "0");
         assert!(rx.try_recv().is_err());
     }
 
