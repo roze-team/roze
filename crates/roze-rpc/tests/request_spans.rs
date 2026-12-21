@@ -19,7 +19,8 @@ use roze_http::{
 use roze_middleware::{apply_common_for_service, CommonMiddlewareConfig};
 use roze_rate_limit::{RateLimiter, RateLimiterConfig};
 use roze_rpc::rpc::{
-    client_request, error_from_status, response_with_context, run_method, status_from_error,
+    business_failure, client_request, error_from_status, response_with_context, run_method,
+    status_from_error,
 };
 use roze_trace::{remote_parent, TRACEPARENT_HEADER, TRACESTATE_HEADER};
 use serde_json::{json, Value};
@@ -82,10 +83,20 @@ impl Health for Hop {
                 }
                 match payload.service.split_once(':').unwrap().0 {
                     "fail" => Err(status_from_error(
-                        RozeError::Internal(DEPENDENCY_ERROR.into()),
+                        business_failure(
+                            &context,
+                            "customer_not_in_catalog",
+                            RozeError::Internal(DEPENDENCY_ERROR.into()),
+                        ),
                         &context,
                     )),
-                    "reject" => Err(status_from_error(RozeError::Forbidden, &context)),
+                    "reject" => Err(roze_rpc::business_status(
+                        "customer_not_authorized",
+                        status_from_error(
+                            business_failure(&context, CREDENTIAL, RozeError::Forbidden),
+                            &context,
+                        ),
+                    )),
                     _ => Ok(response_with_context(
                         HealthCheckResponse { status: 1 },
                         &context,
@@ -263,12 +274,37 @@ async fn http_to_two_grpc_hops_correlate_json_without_otlp() {
                 .await
                 .unwrap();
             let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(!error.to_string().contains("customer_not_in_catalog"));
+            assert!(!error.to_string().contains("invalid_reason"));
             assert_eq!(error["request_id"], id);
             assert_eq!(error["trace_id"], trace_id);
         }
     }
     middle_server.abort();
     leaf_server.abort();
+    let options = roze_rpc::RpcClientOptions {
+        max_retries: 0,
+        ..Default::default()
+    };
+    let ctx = Context::background_with_request_id_and_trace_id("timeout", "timeout-trace");
+    let remote = roze_rpc::retry_status(
+        "upstream",
+        &ctx,
+        || async { Err::<(), _>(Status::deadline_exceeded(DEPENDENCY_ERROR)) },
+        options,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(remote.code(), Code::DeadlineExceeded);
+    let local = roze_rpc::retry_status(
+        "local",
+        &ctx.with_timeout(std::time::Duration::from_millis(10)),
+        std::future::pending::<Result<(), Status>>,
+        options,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(local.code(), Code::DeadlineExceeded);
     drop(logging);
 
     let output = fs::read_to_string(directory.path().join("requests.log")).unwrap();
@@ -286,13 +322,36 @@ async fn http_to_two_grpc_hops_correlate_json_without_otlp() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    let timeouts: Vec<_> = events
+        .iter()
+        .map(|event| &event["fields"])
+        .filter(|fields| fields["event"] == "rpc.client.timeout")
+        .collect();
+    assert_eq!(timeouts.len(), 2);
+    assert_eq!(timeouts[0]["deadline_source"], "call");
+    assert_eq!(timeouts[1]["deadline_source"], "local_deadline");
+    for timeout in timeouts {
+        assert_eq!(timeout["attempt"], 1);
+        assert_eq!(timeout["trace_id"], "timeout-trace");
+        assert_eq!(timeout["request_id"], "timeout");
+    }
     let arrivals = arrivals.lock().unwrap();
     for (id, _, trust, parent, legacy_trace, outcome, http_status, grpc_code) in cases {
-        let request_events: Vec<_> = events
+        let (failures, request_events): (Vec<_>, Vec<_>) = events
             .iter()
             .map(|event| &event["fields"])
             .filter(|fields| fields["request_id"] == id)
-            .collect();
+            .partition(|fields| fields["event"] == "rpc.business.failure");
+        assert_eq!(failures.len(), usize::from(http_status >= 400));
+        if let Some(fields) = failures.first() {
+            let reason = if http_status == 403 {
+                "invalid_reason"
+            } else {
+                "customer_not_in_catalog"
+            };
+            assert_eq!(fields["reason"], reason);
+            assert_eq!(fields["trace_id"], request_events[0]["trace_id"]);
+        }
         assert_eq!(
             request_events.len(),
             6,
@@ -320,6 +379,14 @@ async fn http_to_two_grpc_hops_correlate_json_without_otlp() {
             };
             assert_eq!(started["event"], format!("{prefix}.started"));
             assert_eq!(terminal["event"], format!("{prefix}.{outcome}"));
+            if service == "leaf" && http_status >= 400 {
+                assert_eq!(failures[0]["span_id"], terminal["span_id"]);
+            }
+            if service == "leaf" && http_status == 403 {
+                assert_eq!(terminal["business_reason"], "customer_not_authorized");
+            } else {
+                assert!(terminal.get("business_reason").is_none());
+            }
             for field in ["request_id", "trace_id", "span_id", "parent_span_id"] {
                 assert_eq!(started[field], terminal[field], "{id}/{service}/{field}");
             }

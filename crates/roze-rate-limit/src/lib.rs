@@ -350,6 +350,7 @@ impl RateLimiter {
     pub fn from_config(config: &RateLimiterConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let store_kind = config.resolved_store_kind();
+        #[cfg(feature = "redis")]
         let key_prefix = match config.namespace.as_deref().filter(|value| non_empty(value)) {
             Some(namespace) => format!(
                 "{}:{}",
@@ -361,6 +362,11 @@ impl RateLimiter {
         let store: Arc<dyn RateLimitStore> = match store_kind {
             RateLimitStoreKind::Auto => unreachable!("auto store kind must resolve before use"),
             RateLimitStoreKind::Memory => Arc::new(InMemoryRateLimitStore::default()),
+            #[cfg(not(feature = "redis"))]
+            RateLimitStoreKind::Redis => {
+                anyhow::bail!("Redis rate limiting requires the roze-rate-limit/redis feature")
+            }
+            #[cfg(feature = "redis")]
             RateLimitStoreKind::Redis => Arc::new(RedisRateLimitStore::connect_topology(
                 config.redis_url.as_deref().unwrap_or_default(),
                 &config.redis_cluster_urls,
@@ -572,12 +578,14 @@ fn retry_after_for_tokens(tokens: f64, limit: RateLimit) -> Duration {
     .max(Duration::from_millis(1))
 }
 
+#[cfg(feature = "redis")]
 #[derive(Clone)]
 pub struct RedisRateLimitStore {
     client: roze_redis::RedisClient,
     key_prefix: String,
 }
 
+#[cfg(feature = "redis")]
 impl fmt::Debug for RedisRateLimitStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -587,6 +595,7 @@ impl fmt::Debug for RedisRateLimitStore {
     }
 }
 
+#[cfg(feature = "redis")]
 impl RedisRateLimitStore {
     pub fn connect(url: &str, key_prefix: &str) -> anyhow::Result<Self> {
         Self::connect_topology(url, &[], key_prefix)
@@ -612,6 +621,7 @@ impl RedisRateLimitStore {
     }
 }
 
+#[cfg(feature = "redis")]
 const REDIS_TOKEN_BUCKET: &str = r#"
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
@@ -636,6 +646,7 @@ redis.call('PEXPIRE', KEYS[1], math.max(full_refill_ms * 2, refill_ms + 1000))
 return {allowed, retry_after_ms}
 "#;
 
+#[cfg(feature = "redis")]
 #[async_trait]
 impl RateLimitStore for RedisRateLimitStore {
     async fn check(&self, key: &str, limit: RateLimit) -> anyhow::Result<RateLimitDecision> {
@@ -672,6 +683,7 @@ impl RateLimitStore for RedisRateLimitStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "redis")]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn route_identity(subject: &str) -> RateLimitIdentity {
@@ -839,6 +851,22 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "redis"))]
+    #[test]
+    fn redis_configuration_never_silently_falls_back_to_memory() {
+        RateLimiter::from_config(&RateLimiterConfig::default()).expect("memory");
+        for store in [RateLimitStoreKind::Auto, RateLimitStoreKind::Redis] {
+            let config = RateLimiterConfig {
+                store,
+                redis_url: Some("redis://localhost".into()),
+                ..Default::default()
+            };
+            let error = RateLimiter::from_config(&config).unwrap_err();
+            assert!(error.to_string().contains("roze-rate-limit/redis"));
+        }
+    }
+
+    #[cfg(feature = "redis")]
     #[tokio::test]
     #[ignore = "requires ROZE_TEST_REDIS_URL"]
     async fn two_instances_share_atomic_redis_quota_across_restart() {

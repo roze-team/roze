@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+mod preflight;
 
 use rozectl::generator::{
     self,
@@ -238,6 +239,8 @@ enum Commands {
         command: DevCommands,
     },
     Doctor {
+        #[command(flatten)]
+        preflight: preflight::Options,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -1774,11 +1777,12 @@ fn run() -> anyhow::Result<()> {
         },
         Commands::Dev { command } => run_dev(command)?,
         Commands::Doctor {
+            preflight,
             config,
             port,
             tcp,
             tool,
-        } => run_doctor(config, port, tcp, tool)?,
+        } => run_doctor(config, port, tcp, tool, preflight)?,
         Commands::Doc { command } => match command {
             DocCommands::Service { api, out, force } => {
                 validate_api_for_generation(&api)?;
@@ -3904,8 +3908,9 @@ fn run_doctor(
     ports: Vec<u16>,
     tcp_targets: Vec<String>,
     extra_tools: Vec<String>,
+    preflight: preflight::Options,
 ) -> anyhow::Result<()> {
-    let mut checks = Vec::new();
+    let mut checks = preflight.checks(config.as_deref());
     for tool in doctor_tools(extra_tools) {
         checks.push(check_tool(&tool));
     }
@@ -5338,6 +5343,26 @@ application:
         )
         .expect("write valid config");
         assert_eq!(check_config(&valid).status, DoctorStatus::Ok);
+        let cli = Cli::try_parse_from([
+            "rozectl",
+            "doctor",
+            "--config",
+            valid.to_str().unwrap(),
+            "--require-application",
+            "/feature",
+            "--require-application",
+            "/missing",
+        ])
+        .unwrap();
+        let Commands::Doctor { preflight, .. } = cli.command else {
+            panic!()
+        };
+        let checks = preflight.checks(Some(&valid));
+        assert_eq!(checks[0].status, DoctorStatus::Ok);
+        assert_eq!(checks[1].status, DoctorStatus::Fail);
+        assert!(!checks[0].detail.contains("enabled"));
+        assert!(Cli::try_parse_from(["rozectl", "doctor", "--ready-expect", "/code=0"]).is_err());
+        assert!(Cli::try_parse_from(["rozectl", "doctor", "--manager", "systemd"]).is_err());
 
         let invalid = directory.path().join("invalid.yaml");
         fs::write(&invalid, "name: [not-valid").expect("write invalid config");

@@ -53,6 +53,22 @@ jobs:
             exit 1
           fi
 
+      - name: Check reduced runtime features
+        run: |
+          cargo test --locked --lib --no-default-features -p roze-config -p roze-rate-limit
+          cargo tree --locked --no-default-features -p roze-rpc -p roze-log -e normal,build --prefix none > target/no-redis.txt
+          if grep -E '^(redis|roze-redis) v' target/no-redis.txt; then
+            echo "Unexpected Redis dependency in reduced runtime"
+            exit 1
+          fi
+          for driver in postgres mysql sqlite; do
+            packages=(-p roze-db -p roze-orm -p roze-transaction-sql -p roze-sqlx)
+            cargo test --locked --lib --no-default-features --features "$driver" "${packages[@]}"
+            cargo tree --locked --no-default-features --features "$driver" "${packages[@]}" -e normal,build --prefix none > target/driver-tree.txt
+            actual=$(awk '/^sqlx-(mysql|postgres|sqlite) v/ {print $1}' target/driver-tree.txt | sort -u)
+            test "$actual" = "sqlx-$driver"
+          done
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

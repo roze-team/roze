@@ -4,11 +4,15 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["redis"]
+redis = ["dep:roze-redis"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
-roze-redis = { path = "../roze-redis" }
+roze-redis = { path = "../roze-redis", optional = true }
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

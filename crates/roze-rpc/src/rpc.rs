@@ -1011,6 +1011,67 @@ pub fn reconcile_retry_budget<T>(context: &Context, result: &Result<Response<T>,
     }
 }
 
+fn checked_reason(reason: &'static str) -> &'static str {
+    if (1..=64).contains(&reason.len())
+        && reason.starts_with(|c: char| c.is_ascii_lowercase())
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        reason
+    } else {
+        "invalid_reason"
+    }
+}
+
+#[derive(Debug)]
+struct BusinessReason(&'static str);
+
+impl std::fmt::Display for BusinessReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RPC business failure")
+    }
+}
+
+impl std::error::Error for BusinessReason {}
+
+/// Tag a locally constructed tonic status for the terminal run_method event.
+/// Preserves an existing error source. Never put customer data in a reason.
+#[must_use]
+pub fn business_status(reason: &'static str, mut status: Status) -> Status {
+    if std::error::Error::source(&status).is_none() {
+        status.set_source(std::sync::Arc::new(BusinessReason(checked_reason(reason))));
+    }
+    status
+}
+
+/// Read a local status annotation. The reason is not transmitted over gRPC.
+pub fn business_status_reason(status: &Status) -> Option<&'static str> {
+    std::error::Error::source(status)?
+        .downcast_ref::<BusinessReason>()
+        .map(|reason| reason.0)
+}
+
+/// Record a stable, service-defined reason at the failure site. The original
+/// error passes through unchanged. Never use customer data as a reason.
+#[must_use]
+pub fn business_failure(context: &Context, reason: &'static str, error: RozeError) -> RozeError {
+    let reason = checked_reason(reason);
+    tracing::warn!(
+        event = "rpc.business.failure",
+        protocol = "rpc",
+        span_id = method_observation::observed_span_id().as_deref(),
+        reason,
+        error_kind = error.kind(),
+        code = error.code(),
+        business_code = error.fallback_body().and_then(|body| body.get("code")).and_then(|code| code.as_i64()),
+        request_id = %context.request_id(),
+        trace_id = %context.trace_id(),
+        "RPC business failure"
+    );
+    error
+}
+
 pub fn status_from_error(error: RozeError, context: &Context) -> Status {
     let code = grpc_code_from_error(&error);
     let locale = context.locale();
@@ -1751,6 +1812,8 @@ where
         .record_call(&budget_key);
     let mut attempt = 0usize;
     let mut previous = None;
+    let started = Instant::now();
+    let mut deadline_source = "call";
     let result = loop {
         tracing::debug!(
             protocol = "rpc",
@@ -1771,7 +1834,8 @@ where
                 break Err(Status::cancelled("RPC cancelled"))
             }
             Err(roze_context::CancelReason::DeadlineExceeded) => {
-                break Err(Status::deadline_exceeded("RPC deadline exceeded"))
+                deadline_source = "local_deadline";
+                break Err(Status::deadline_exceeded("RPC deadline exceeded"));
             }
         };
         match response {
@@ -1815,6 +1879,7 @@ where
                     "RPC retry scheduled"
                 );
                 if let Some(status) = retry_context_status(context, delay) {
+                    deadline_source = "insufficient_deadline_for_retry";
                     tracing::debug!(protocol = "rpc", service, method, decision = ?status.code(), "RPC retry stopped by context");
                     record_resilience_decision(
                         service,
@@ -1835,12 +1900,14 @@ where
                                 Status::cancelled("RPC retry cancelled")
                             }
                             roze_context::CancelReason::DeadlineExceeded => {
+                                deadline_source = "retry_backoff";
                                 Status::deadline_exceeded("RPC retry deadline exceeded")
                             }
                         });
                     }
                 }
                 if let Some(status) = retry_context_status(context, Duration::ZERO) {
+                    deadline_source = "retry_backoff";
                     tracing::debug!(protocol = "rpc", service, method, decision = ?status.code(), "RPC retry stopped after backoff");
                     record_resilience_decision(
                         service,
@@ -1874,6 +1941,22 @@ where
             }
         }
     };
+    if matches!(&result, Err(status) if status.code() == Code::DeadlineExceeded) {
+        tracing::warn!(
+            event = "rpc.client.timeout",
+            protocol = "rpc",
+            service,
+            method,
+            deadline_source,
+            attempt = attempt + 1,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            remaining_deadline_ms = context.remaining_timeout().map(|value| value.as_millis() as u64),
+            request_retry_budget_remaining = context.retry_budget_remaining(),
+            request_id = %context.request_id(),
+            trace_id = %context.trace_id(),
+            "RPC deadline exceeded"
+        );
+    }
     if let Some(guard) = breaker_guard.as_mut() {
         guard.finish(&result);
     }
@@ -2165,6 +2248,47 @@ mod tests {
         assert!(!should_retry_status(&Status::invalid_argument(
             "bad request"
         )));
+    }
+
+    #[test]
+    fn business_status_is_local_and_preserves_existing_sources() {
+        let original = Status::unavailable("catalog_unavailable");
+        let tagged = business_status("customer_not_in_catalog", original.clone());
+        assert_eq!(
+            business_status_reason(&tagged),
+            Some("customer_not_in_catalog")
+        );
+        assert_eq!(tagged.code(), original.code());
+        assert_eq!(tagged.message(), original.message());
+        assert_eq!(tagged.details(), original.details());
+        assert!(tagged.metadata().is_empty());
+        let mut sourced = original.clone();
+        sourced.set_source(std::sync::Arc::new(std::io::Error::other("private")));
+        let sourced = business_status("other", sourced);
+        assert_eq!(business_status_reason(&sourced), None);
+        assert!(std::error::Error::source(&sourced)
+            .unwrap()
+            .is::<std::io::Error>());
+        assert_eq!(
+            business_status_reason(&business_status("Bad value", original)),
+            Some("invalid_reason")
+        );
+    }
+
+    #[test]
+    fn business_reason_preserves_public_fallback_contract() {
+        let context = Context::background();
+        let body = serde_json::json!({"code":28008006, "msg":"unavailable", "data":null});
+        let headers = BTreeMap::from([("retry-after".to_string(), "2".to_string())]);
+        let error = RozeError::fallback_response(503, Some(body.clone()), headers.clone());
+        let reason = "registration_snapshot_unconfigured";
+        let status = status_from_error(business_failure(&context, reason, error), &context);
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(!format!("{status:?}").contains(reason));
+        let restored = error_from_status(&status);
+        assert_eq!(restored.status_code().as_u16(), 503);
+        assert_eq!(restored.fallback_body(), Some(&body));
+        assert_eq!(restored.fallback_headers(), Some(&headers));
     }
 
     #[test]

@@ -1174,6 +1174,7 @@ type ConfigValidator<T> = Arc<dyn Fn(&T) -> Result<()> + Send + Sync + 'static>;
 
 struct ConfigCenterInner<T: Clone> {
     value: RwLock<T>,
+    observation: RwLock<ConfigWatchStatus>,
     listeners: RwLock<Vec<Listener<T>>>,
     reload_listeners: RwLock<Vec<ReloadListener<T>>>,
     version: AtomicU64,
@@ -1220,6 +1221,13 @@ where
         validator(&initial)?;
         let inner = Arc::new(ConfigCenterInner {
             value: RwLock::new(initial),
+            observation: RwLock::new(ConfigWatchStatus {
+                mode: ConfigWatchMode::Unavailable,
+                source: "config-center".into(),
+                last_revision: Some(0),
+                last_error: None,
+                updated_at_millis: current_millis(),
+            }),
             listeners: RwLock::new(Vec::new()),
             reload_listeners: RwLock::new(Vec::new()),
             version: AtomicU64::new(0),
@@ -1239,6 +1247,17 @@ where
 
     pub async fn get_config(&self) -> T {
         self.handle.inner.value.read().await.clone()
+    }
+
+    /// Local applied revision and last watcher observation, without raw config,
+    /// backend addresses or error messages. Native watches can be idle indefinitely.
+    pub async fn watch_status(&self) -> ConfigWatchStatus {
+        let mut status = self.handle.inner.observation.read().await.clone();
+        if self.handle.watch.is_finished() {
+            status.mode = ConfigWatchMode::Unavailable;
+            status.last_error = Some("watch_stopped".into());
+        }
+        status
     }
 
     /// Read the revision and its validated value under the same lock.
@@ -1304,6 +1323,11 @@ async fn watch_loop<T>(
         None
     };
 
+    inner.observation.write().await.mode = if watch_rx.is_some() {
+        ConfigWatchMode::NativeWatch
+    } else {
+        ConfigWatchMode::Polling
+    };
     loop {
         tokio::select! {
             received = async {
@@ -1314,13 +1338,18 @@ async fn watch_loop<T>(
                     Some(subscriber.value().await)
                 }
             } => {
+                let mut observation = inner.observation.write().await;
+                observation.updated_at_millis = current_millis();
                 let snapshot = match received {
                     Some(Ok(raw)) => raw,
                     Some(Err(err)) => {
+                        observation.last_error = Some("read_failed".into());
                         warn!(%err, source = %source, "read config center value failed");
                         continue;
                     }
                     None => {
+                        observation.mode = ConfigWatchMode::Polling;
+                        observation.last_error = Some("watch_closed".into());
                         warn!(source = %source, "config center native watch channel closed, fallback to polling");
                         watch_rx = None;
                         continue;
@@ -1328,6 +1357,12 @@ async fn watch_loop<T>(
                 };
 
                 let hash = snapshot_hash(&snapshot);
+                if hash == last_hash {
+                    observation.last_error = None;
+                } else if last_failed_hash.as_ref() == Some(&hash) {
+                    observation.last_error = Some("reload_rejected".into());
+                }
+                drop(observation);
                 if last_failed_hash.as_ref().is_some_and(|failed| failed != &hash) {
                     last_failed_hash = None;
                 }
@@ -1369,6 +1404,11 @@ async fn watch_loop<T>(
                     err.to_string(),
                 );
 
+                {
+                    let mut status = inner.observation.write().await;
+                    status.last_error = Some("reload_rejected".into());
+                    status.updated_at_millis = current_millis();
+                }
                 notify_reload_listeners(
                     inner.reload_listeners.read().await.clone(),
                     result.clone(),
@@ -1397,8 +1437,12 @@ async fn watch_loop<T>(
 
         {
             let mut current = inner.value.write().await;
+            let mut status = inner.observation.write().await;
             *current = parsed.clone();
             inner.version.store(next_version, Ordering::SeqCst);
+            status.last_revision = i64::try_from(next_version).ok();
+            status.last_error = None;
+            status.updated_at_millis = current_millis();
             last_hash = snapshot_hash.clone();
             last_snapshot = snapshot.clone();
         }
@@ -2091,6 +2135,17 @@ mod tests {
                         let _ = reloaded.send(value.value);
                     })
                     .await;
+                sender.send("invalid-private-input".into()).unwrap();
+                time::timeout(Duration::from_secs(2), async {
+                    while clone.watch_status().await.last_error.is_none() {
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let rejected = clone.watch_status().await;
+                assert_eq!(rejected.last_revision, Some(0));
+                assert_eq!(rejected.last_error.as_deref(), Some("reload_rejected"));
                 sender.send(r#"{"value":2}"#.to_owned()).unwrap();
                 assert_eq!(
                     time::timeout(Duration::from_secs(2), updates.recv())
@@ -2100,6 +2155,10 @@ mod tests {
                 );
                 let (version, value) = clone.versioned_config().await;
                 assert_eq!((version, value.value), (1, 2));
+                let status = clone.watch_status().await;
+                assert_eq!(status.mode, ConfigWatchMode::NativeWatch);
+                assert_eq!(status.last_revision, Some(1));
+                assert_eq!(status.last_error, None);
             }
             assert!(!worker.is_finished());
 

@@ -3,7 +3,11 @@ use crate::{
     parser::{ApiSpec, Field, HttpMethod, RestRoute, RpcMethod, TypeDef},
 };
 
-pub fn render_main(spec: &ApiSpec, config_owns_application_config: bool) -> String {
+pub fn render_main(
+    spec: &ApiSpec,
+    config_owns_application_config: bool,
+    shared_lib: Option<&str>,
+) -> String {
     let package = rpc_proto_module(spec);
     let service = to_pascal_case(&spec.service);
     let server_mod = format!("{}_server", to_snake_case(&service));
@@ -14,14 +18,18 @@ pub fn render_main(spec: &ApiSpec, config_owns_application_config: bool) -> Stri
         "pub mod application_config;"
     };
 
+    // Legacy projects may implement traits on binary-local protobuf types.
+    let modules = match shared_lib {
+        Some(name) => format!("pub use ::{name}::{{client, pb}};"),
+        None => "mod client;\nmod pb;".to_owned(),
+    };
     format!(
         r#"mod application;
 mod config;
 __ROZE_APPLICATION_CONFIG_MODULE__
-mod client;
+{modules}
 mod logic;
 mod model;
-mod pb;
 mod server;
 mod svc;
 mod types;
@@ -1478,7 +1486,7 @@ mod tests {
         )
         .expect("api");
 
-        let rendered = render_main(&spec, true);
+        let rendered = render_main(&spec, true, None);
         assert!(rendered.contains("use roze_service::ServiceGroup;"));
         assert!(rendered.contains("mod model;"));
         assert!(rendered.contains(

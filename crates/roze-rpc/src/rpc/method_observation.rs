@@ -12,7 +12,11 @@ use super::{
 };
 
 tokio::task_local! {
-    static METHOD_OBSERVED: ();
+    static METHOD_OBSERVED: String;
+}
+
+pub(super) fn observed_span_id() -> Option<String> {
+    METHOD_OBSERVED.try_with(Clone::clone).ok()
 }
 
 pub(super) fn method_observed() -> bool {
@@ -74,7 +78,7 @@ where
         "RPC method started"
     );
     let (result, denied_by_governance) = span
-        .scope(METHOD_OBSERVED.scope((), async {
+        .scope(METHOD_OBSERVED.scope(log.span_id.clone(), async {
             if let Err(status) =
                 enforce_method_rate_limit(limiter, service, method, &request, &context, governance)
                     .await
@@ -125,6 +129,7 @@ impl MethodLog<'_> {
                 .ok()
         });
         let kind = status.and_then(error_kind);
+        let business_reason = status.and_then(super::business_status_reason);
         macro_rules! terminal {
             ($level:ident, $event:literal, $outcome:literal) => {{
                 tracing::event!(
@@ -136,6 +141,7 @@ impl MethodLog<'_> {
                     grpc_code = grpc_code as i32,
                     code,
                     error_kind = kind,
+                    business_reason,
                     outcome = $outcome,
                     elapsed_ms = self.started.elapsed().as_millis() as u64,
                     request_id = %self.request_id,

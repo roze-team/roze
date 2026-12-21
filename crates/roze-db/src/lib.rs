@@ -633,6 +633,7 @@ mod tests {
         assert_eq!(config.min_connections, 1);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn read_uses_primary_when_replicas_are_empty() {
         let config = DatabaseConfig {
@@ -720,6 +721,7 @@ mod tests {
         assert!(ShardRouter::new("tenant/42", [ShardId::new("shard-00").unwrap()]).is_err());
     }
 
+    #[cfg(feature = "sqlite")]
     fn single_connection_config() -> DatabaseConfig {
         DatabaseConfig {
             mode: DatabaseMode::Direct,
@@ -736,6 +738,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn exhausted_pool_respects_request_deadlines_and_recovers() {
         let db = connect(&single_connection_config()).await.unwrap();
@@ -769,6 +772,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn transaction_is_pinned_to_one_resolved_shard() {
         let config = single_connection_config();

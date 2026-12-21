@@ -4,6 +4,12 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["mysql", "postgres", "sqlite"]
+mysql = ["sea-orm/sqlx-mysql"]
+postgres = ["sea-orm/sqlx-postgres"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+
 [dependencies]
 roze-context = { path = "../roze-context" }
 anyhow.workspace = true

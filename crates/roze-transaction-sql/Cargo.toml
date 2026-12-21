@@ -5,7 +5,10 @@ license.workspace = true
 version.workspace = true
 
 [features]
-default = ["toasty"]
+default = ["toasty", "mysql", "postgres", "sqlite"]
+mysql = ["sea-orm/sqlx-mysql"]
+postgres = ["sea-orm/sqlx-postgres"]
+sqlite = ["sea-orm/sqlx-sqlite"]
 toasty = ["dep:toasty", "dep:mysql_async"]
 
 [dependencies]

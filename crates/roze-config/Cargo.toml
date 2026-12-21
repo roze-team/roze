@@ -21,7 +21,7 @@ veil.workspace = true
 thiserror.workspace = true
 roze-auth = { path = "../roze-auth" }
 roze-nats = { path = "../roze-nats" }
-roze-rate-limit = { path = "../roze-rate-limit" }
+roze-rate-limit = { path = "../roze-rate-limit", default-features = false }
 roze-resilience = { path = "../roze-resilience" }
 roze-storage = { path = "../roze-storage" }
 

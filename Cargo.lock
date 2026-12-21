@@ -5202,6 +5202,7 @@ dependencies = [
  "anyhow",
  "clap",
  "config",
+ "logos",
  "protox",
  "regex",
  "reqwest",

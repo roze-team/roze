@@ -667,6 +667,43 @@ configuration, resolve supported secret references, reject unknown production
 fields, and run `ServiceConfig` semantic validation. Validation never prints
 the resolved configuration or secret values.
 
+Additional read-only preflight checks are opt-in. Failed checks return a
+non-zero exit code. Run them in the deployment environment with the same
+mounts and environment variables as the service.
+
+```bash
+rozectl doctor --min-memory-mib 6400
+rozectl doctor --config config.yaml --require-application /catalog_reads/path
+rozectl doctor --watch-status watch.json --watch-max-age 60
+rozectl doctor --registration-org 3 --registration-catalog catalog.json
+rozectl doctor --ready-url http://127.0.0.1:3000/readyz --ready-expect /code=0
+rozectl doctor --manager systemd --unit orders.service --program orders
+```
+
+- The Linux memory check uses MemAvailable and visible cgroup v2 limits.
+  The build lock and admission policy remain in `scripts/build-service.sh`.
+- Repeat `--require-application` for JSON pointers under `application`.
+  Missing, null, blank and empty collection values fail. Zero and false are valid.
+- Export `serde_json::to_vec(&center.watch_status().await)?` from a trusted
+  process to a private file. The local revision starts at zero and advances
+  after successful validation. A rejected reload retains the prior version.
+  The reported age measures time since the last observation. Omit the optional
+  age limit for quiet native watches without periodic notifications.
+- `--registration-org` reads the current process's `REGISTRATION_SNAPSHOT`.
+  It checks organization, timestamp (less than 90 seconds old), ordered user
+  IDs and registration sources. The optional catalog check reads the staged
+  catalog JSON, validates registration defaults and shows its revision and
+  rates-only setting. It cannot establish whether a running process
+  loaded those rows or whether the catalog grants access to a specific user.
+- Use a safe GET endpoint without credentials. The client has a five-second
+  timeout, disables proxies and redirects, and checks for a 2xx response.
+  For business readiness repeat `--ready-expect` with JSON pointer and JSON
+  literal pairs. All assertions must match a body of at most 1 MiB.
+  Choose a probe that exercises the relevant business rules.
+- The manager check reads system-level systemd ActiveState and Supervisor
+  status for the two exact names. Both tools must be available. Unexpected,
+  unknown and duplicate states fail. It never switches or stops processes.
+
 Start, stop, or inspect the local dependency stack:
 
 ```bash

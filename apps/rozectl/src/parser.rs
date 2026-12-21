@@ -1064,46 +1064,75 @@ fn parse_status_code(value: &str) -> Option<u16> {
         .filter(|status| (100..=599).contains(status))
 }
 
-pub(crate) fn strip_api_comments(source: &str) -> Result<String, ParseError> {
-    let mut output = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    let mut line = 0;
-    let mut quote = None;
-    let mut block_start = None;
-    while let Some(ch) = chars.next() {
-        if ch == '\n' {
-            line += 1;
-            output.push(ch);
-        } else if block_start.is_some() {
-            if ch == '*' && chars.next_if_eq(&'/').is_some() {
-                block_start = None;
+// Recognize syntax only outside quoted values. Ordinary source is copied by
+// span, so an API without comments can borrow the entire input.
+#[derive(logos::Logos, Debug, PartialEq)]
+enum CommentToken {
+    #[regex("[^/\"`]+")]
+    #[token("/")]
+    Text,
+    #[token("\"")]
+    Quoted,
+    #[token("`")]
+    Tag,
+    #[token("//")]
+    Line,
+    #[token("/*")]
+    Block,
+}
+
+pub(crate) fn strip_api_comments(source: &str) -> Result<std::borrow::Cow<'_, str>, ParseError> {
+    use logos::Logos;
+    use std::borrow::Cow;
+
+    if !source.contains("//") && !source.contains("/*") {
+        return Ok(Cow::Borrowed(source));
+    }
+    let mut lexer = CommentToken::lexer(source);
+    let mut output = String::new();
+    let mut start = 0;
+    while let Some(token) = lexer.next() {
+        let rest = lexer.remainder();
+        match token {
+            Ok(CommentToken::Quoted) => {
+                let mut escaped = false;
+                let end = rest.bytes().position(|b| {
+                    let close = b == b'"' && !escaped;
+                    escaped = !escaped && b == b'\\';
+                    close
+                });
+                lexer.bump(end.map_or(rest.len(), |i| i + 1));
             }
-        } else if let Some(delimiter) = quote {
-            output.push(ch);
-            if ch == '\\' && delimiter == '"' {
-                if let Some(escaped) = chars.next() {
-                    line += usize::from(escaped == '\n');
-                    output.push(escaped);
+            Ok(CommentToken::Tag) => {
+                lexer.bump(rest.find('`').map_or(rest.len(), |i| i + 1));
+            }
+            Ok(CommentToken::Line | CommentToken::Block) => {
+                let span = lexer.span();
+                if start == 0 {
+                    output.reserve(source.len());
                 }
-            } else if ch == delimiter {
-                quote = None;
+                output.push_str(&source[start..span.start]);
+                if token == Ok(CommentToken::Line) {
+                    lexer.bump(rest.find('\n').unwrap_or(rest.len()));
+                } else {
+                    let Some(end) = rest.find("*/") else {
+                        let line = source[..span.start].matches('\n').count();
+                        return invalid(line, "unterminated block comment");
+                    };
+                    output.push(' ');
+                    output.extend(rest[..end].matches('\n'));
+                    lexer.bump(end + 2);
+                }
+                start = lexer.span().end;
             }
-        } else if matches!(ch, '"' | '`') {
-            quote = Some(ch);
-            output.push(ch);
-        } else if ch == '/' && chars.next_if_eq(&'/').is_some() {
-            while chars.next_if(|ch| *ch != '\n').is_some() {}
-        } else if ch == '/' && chars.next_if_eq(&'*').is_some() {
-            block_start = Some(line);
-            output.push(' ');
-        } else {
-            output.push(ch);
+            Ok(CommentToken::Text) | Err(()) => {}
         }
     }
-    if let Some(line) = block_start {
-        return invalid(line, "unterminated block comment");
+    if start == 0 {
+        return Ok(Cow::Borrowed(source));
     }
-    Ok(output)
+    output.push_str(&source[start..]);
+    Ok(Cow::Owned(output))
 }
 
 fn invalid<T>(line_no: usize, message: impl Into<String>) -> Result<T, ParseError> {
@@ -1126,6 +1155,29 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn comments_preserve_quoted_markers_unicode_and_physical_lines() {
+        let unchanged = r#"url: "https://service/\"/*x*/" `json:"//"` /user/:id"#;
+        assert!(matches!(
+            strip_api_comments(unchanged).unwrap(),
+            std::borrow::Cow::Borrowed(value) if value == unchanged
+        ));
+        let input = format!("{unchanged} // 备注\r\n名/**/字/* a\nb */末尾// end");
+        assert_eq!(
+            strip_api_comments(&input).unwrap(),
+            format!("{unchanged} \n名 字 \n末尾")
+        );
+        let escaped = "\"line\\\n//text\"\n/* unterminated";
+        assert!(matches!(
+            strip_api_comments(escaped),
+            Err(ParseError::InvalidLine { line: 3, .. })
+        ));
+        for input in ["\"open // comment", "`open /* comment", "/相邻/"] {
+            assert_eq!(strip_api_comments(input).unwrap(), input);
+        }
+        assert!(strip_api_comments("/*/").is_err());
+    }
 
     #[test]
     fn diagnostics_count_lines_inside_block_comments() {

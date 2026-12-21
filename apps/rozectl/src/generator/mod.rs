@@ -4148,13 +4148,14 @@ fn generate_rpc_project_in_place(
     let config_migration = migrate_legacy_config_module(out, options.mode)?;
     write_preserved(&out.join("src/config/mod.rs"), config_rs(), options.mode)?;
     fs::write(out.join("src/pb/mod.rs"), render_pb(spec))?;
+    let (optional_mongo, shared_lib) = rpc_manifest_options(out)?;
     fs::write(
         out.join("src/types/mod.rs"),
         types::render_types(&spec.types),
     )?;
     fs::write(
         out.join("src/svc/mod.rs"),
-        rpc_service_context_rs(rpc_clients, spec_uses_idempotency(spec)),
+        rpc_service_context_rs(rpc_clients, spec_uses_idempotency(spec), optional_mongo),
     )?;
     migrate_legacy_application_hook(out, options.mode)?;
     write_preserved(
@@ -4196,7 +4197,11 @@ fn generate_rpc_project_in_place(
     fs::write(out.join("src/lib.rs"), rpc::render_lib())?;
     fs::write(
         out.join("src/main.rs"),
-        rpc::render_main(spec, config_migration != ConfigMigration::PreservedCustom),
+        rpc::render_main(
+            spec,
+            config_migration != ConfigMigration::PreservedCustom,
+            shared_lib.as_deref(),
+        ),
     )?;
     fs::write(out.join("proto/service.proto"), render_proto(spec)?)?;
     ensure_model_module(out)?;
@@ -4477,6 +4482,20 @@ fn write_cargo_toml_with_rpc_clients(
         &explicit_manifest,
     )?;
     if options.mode != GenerateMode::Update || !path.exists() {
+        if kind == ProjectKind::Rpc {
+            // Keep the legacy default, but let consumers omit the Mongo driver.
+            let mut manifest = generated_manifest.parse::<toml_edit::DocumentMut>()?;
+            manifest["dependencies"]["roze-mongo"]
+                .as_inline_table_mut()
+                .context("expected an inline RPC Mongo dependency")?
+                .insert("optional", true.into());
+            let mut defaults = toml_edit::Array::new();
+            defaults.push("roze-mongo");
+            manifest["features"] = toml_edit::Item::Table(toml_edit::Table::new());
+            manifest["features"]["default"] = toml_edit::value(defaults);
+            generated_manifest =
+                format!("{manifest}\n[package.metadata.roze]\nshared-rpc-modules = true\n");
+        }
         return fs::write(&path, generated_manifest)
             .with_context(|| format!("failed to write {}", path.display()));
     }
@@ -12868,7 +12887,42 @@ impl ServiceContext {
     inject_rpc_clients_into_service_context(out, rpc_clients)
 }
 
-fn rpc_service_context_rs(rpc_clients: &[RpcClientBinding], uses_idempotency: bool) -> String {
+fn rpc_manifest_options(out: &Path) -> anyhow::Result<(bool, Option<String>)> {
+    let manifest = fs::read_to_string(out.join("Cargo.toml"))?.parse::<toml_edit::DocumentMut>()?;
+    let optional_mongo = manifest["dependencies"]["roze-mongo"]
+        .get("optional")
+        .and_then(toml_edit::Item::as_bool)
+        == Some(true);
+    let package = &manifest["package"];
+    let shared = package
+        .get("metadata")
+        .and_then(|metadata| metadata.get("roze"))
+        .and_then(|roze| roze.get("shared-rpc-modules"))
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(false);
+    if !shared {
+        return Ok((optional_mongo, None));
+    }
+    let name = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .or_else(|| package.get("name"))
+        .and_then(toml_edit::Item::as_str)
+        .context("missing RPC library name")?
+        .replace('-', "_");
+    let ident = if is_rust_keyword(&name) {
+        format!("r#{name}")
+    } else {
+        name
+    };
+    Ok((optional_mongo, Some(ident)))
+}
+
+fn rpc_service_context_rs(
+    rpc_clients: &[RpcClientBinding],
+    uses_idempotency: bool,
+    optional_mongo: bool,
+) -> String {
     let out = r#"#![allow(dead_code)]
 
 use std::sync::Arc;
@@ -12884,6 +12938,7 @@ pub struct ServiceContext {
     pub extensions: roze_service::ApplicationExtensions,
     pub db_connections: Option<roze_db::DatabaseConnections>,
     pub db_shards: Option<roze_db::ShardedDatabase>,
+    __MONGO_CFG__
     pub mongo: Option<roze_mongo::MongoDatabase>,
     pub cache: Option<roze_cache::RedisCache>,
     pub mq: Option<Arc<roze_nats::NatsJetStream>>,
@@ -12907,6 +12962,8 @@ impl ServiceContext {
             .as_ref()
             .and_then(roze_db::DatabaseRuntime::sharded)
             .cloned();
+        __MONGO_GUARD__
+        __MONGO_CFG__
         let mongo = roze_mongo::connect_optional(config.mongo.as_ref()).await?;
         let cache = match config.cache.as_ref() {
             Some(cache) => Some(
@@ -12934,6 +12991,7 @@ impl ServiceContext {
                 async move { database_runtime.health_check().await.map_err(Into::into) }
             });
         }
+        __MONGO_CFG__
         if let Some(mongo) = mongo.clone() {
             health.register_dependency("mongo", move || {
                 let mongo = mongo.clone();
@@ -13065,6 +13123,7 @@ impl ServiceContext {
             extensions: roze_service::ApplicationExtensions::new(),
             db_connections,
             db_shards,
+            __MONGO_CFG__
             mongo,
             cache,
             mq,
@@ -13204,6 +13263,19 @@ impl ServiceContext {
 }
 "#
     .replace("__USES_IDEMPOTENCY__", &uses_idempotency.to_string());
+    let out = if optional_mongo {
+        out.replace("__MONGO_CFG__", r#"#[cfg(feature = "roze-mongo")]"#)
+            .replace(
+                "__MONGO_GUARD__",
+                r#"#[cfg(not(feature = "roze-mongo"))]
+        anyhow::ensure!(config.mongo.is_none(), "MongoDB configuration requires the roze-mongo feature");"#,
+            )
+    } else {
+        out.replace("            __MONGO_CFG__\n", "")
+            .replace("        __MONGO_CFG__\n", "")
+            .replace("    __MONGO_CFG__\n", "")
+            .replace("        __MONGO_GUARD__\n", "")
+    };
     inject_rpc_clients_into_service_context(out, rpc_clients)
 }
 
@@ -13650,7 +13722,7 @@ mod tests {
     fn generated_service_context_accepts_persistent_outbox_store() {
         for rendered in [
             rest_service_context_rs(&[], true),
-            rpc_service_context_rs(&[], true),
+            rpc_service_context_rs(&[], true, false),
         ] {
             assert!(rendered.contains("Arc<dyn roze_transaction::OutboxStore>"));
             assert!(rendered.contains("pub fn with_outbox_store"));
@@ -13693,7 +13765,7 @@ mod tests {
 
         for (kind, rendered) in [
             ("api", rest_service_context_rs(&[], false)),
-            ("rpc", rpc_service_context_rs(&[], false)),
+            ("rpc", rpc_service_context_rs(&[], false, false)),
         ] {
             let out = temp_test_root(&format!("rozectl-{kind}-managed-rpc"));
             fs::create_dir_all(out.join("src/svc")).expect("create service context directory");
@@ -15684,6 +15756,76 @@ roze-config.workspace = true
     }
 
     #[test]
+    fn rpc_driver_selection_survives_updates_and_legacy_manifests() {
+        let root = temp_test_root("rozectl-rpc-drivers");
+        let out = root.join("orders");
+        create_rpc_project(
+            "orders",
+            &out,
+            GenerateOptions::new(GenerateMode::Create, DependencySource::Git),
+        )
+        .unwrap();
+        let path = out.join("Cargo.toml");
+        let load = || {
+            fs::read_to_string(&path)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap()
+        };
+        let update = || {
+            registry()
+                .dispatch(GeneratorCommand::RpcGenerate {
+                    api: out.join("orders.api"),
+                    out: out.clone(),
+                    options: GenerateOptions::new(GenerateMode::Update, DependencySource::Git),
+                })
+                .unwrap();
+        };
+        let mut manifest = load();
+        assert_eq!(
+            manifest["features"]["default"]
+                .as_array()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_str(),
+            Some("roze-mongo")
+        );
+        manifest["features"]["default"] = toml_edit::value(toml_edit::Array::new());
+        fs::write(&path, manifest.to_string()).unwrap();
+        update();
+        update();
+        assert!(rpc_manifest_options(&out).unwrap().0);
+        let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+        assert!(main.contains("orders::{client, pb}"));
+        assert!(!main.contains("mod pb;"));
+        assert!(load()["features"]["default"].as_array().unwrap().is_empty());
+        let svc = fs::read_to_string(out.join("src/svc/mod.rs")).unwrap();
+        assert_eq!(svc.matches(r#"#[cfg(feature = "roze-mongo")]"#).count(), 4);
+        assert!(svc.contains("config.mongo.is_none()"));
+        assert!(!svc.contains("__MONGO_"));
+
+        let mut legacy = load();
+        legacy.remove("features");
+        legacy["package"].as_table_mut().unwrap().remove("metadata");
+        legacy["dependencies"]["roze-mongo"]
+            .as_inline_table_mut()
+            .unwrap()
+            .remove("optional");
+        fs::write(&path, legacy.to_string()).unwrap();
+        update();
+        assert_eq!(rpc_manifest_options(&out).unwrap(), (false, None));
+        let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+        assert!(main.contains("mod pb;"));
+        assert!(main.contains("mod client;"));
+        let svc = fs::read_to_string(out.join("src/svc/mod.rs")).unwrap();
+        assert!(svc.contains("roze_mongo::connect_optional"));
+        assert!(!svc.contains("feature = \"roze-mongo\""));
+        assert!(!svc.contains("__MONGO_"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rpc_generate_outputs_rpc_project_only() {
         let root = temp_test_root("rozectl-rpc-generate-test");
         let api = root.join("user.api");
@@ -16177,6 +16319,7 @@ roze-config.workspace = true
         .expect("repeat Toasty model generation after RPC update");
 
         cargo_check_generated(&out.join("Cargo.toml"));
+        cargo_generated(&out.join("Cargo.toml"), "check", &["--no-default-features"]);
         cargo_clippy_generated(&out.join("Cargo.toml"));
         fs::remove_dir_all(root).expect("remove compile workspace");
     }

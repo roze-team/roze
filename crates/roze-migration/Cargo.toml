@@ -7,6 +7,6 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["mysql", "postgres", "sqlite"] }
 thiserror.workspace = true
 tokio.workspace = true
