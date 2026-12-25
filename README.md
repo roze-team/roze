@@ -202,6 +202,13 @@ Use Cargo from an existing checkout on other platforms.
 cargo install --locked --path apps/rozectl
 ```
 
+To [force a source update](docs/usage/README.md#force-update-rozectl-from-git)
+even when the version number is unchanged, run:
+
+```bash
+cargo install --git https://github.com/roze-team/roze.git rozectl --locked --force
+```
+
 Verify the installation:
 
 ```bash

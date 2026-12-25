@@ -88,6 +88,30 @@ bash install-rozectl-release.sh "$tag"
 
 Make sure the installation directory printed by the installer is on `PATH`.
 
+### Force update rozectl from Git
+
+To reinstall the CLI from the repository's default branch even when the
+version number is unchanged, run this in PowerShell or Bash:
+
+```bash
+cargo install --git https://github.com/roze-team/roze.git rozectl --locked --force
+```
+
+`--force` replaces the Cargo-installed executable. We recommend `--locked`
+to use the dependency versions in the repository's `Cargo.lock`. The command
+without `--locked` is still supported:
+
+```bash
+cargo install --git https://github.com/roze-team/roze.git rozectl --force
+```
+
+If your installed CLI supports `rozectl upgrade`, you can use it directly.
+Run `rozectl upgrade --dry-run` to preview the Cargo command.
+
+Check the version on your `PATH` with `rozectl --version`. If you have multiple
+installations, use `Get-Command rozectl -All` in PowerShell or `type -a rozectl`
+in Bash to see which executable runs first.
+
 ### Build from source
 
 For a source install with rustup, select the repository toolchain explicitly
