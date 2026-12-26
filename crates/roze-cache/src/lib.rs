@@ -548,6 +548,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_grant_retries_after_short_backoff_without_extending_old_lease() {
+        let cache = test_cache("redis://127.0.0.1:0/");
+        for _ in 0..2 {
+            let current = cache
+                .leased_model_revision(|| async { Ok("v".into()) }, |_| async { Ok(None) })
+                .await
+                .unwrap();
+            assert_eq!(current, "v");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let renewed = cache
+            .leased_model_revision(
+                || async { anyhow::bail!("grant was not retried") },
+                |_| async {
+                    Ok(Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(1),
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renewed, "v");
+    }
+
+    #[tokio::test]
     async fn expired_or_denied_grant_requires_fresh_sql() {
         let cache = test_cache("redis://127.0.0.1:0/");
         for version in ["one", "two", "three"] {

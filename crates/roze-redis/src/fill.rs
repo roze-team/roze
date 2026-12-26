@@ -48,6 +48,21 @@ pub(super) fn reservation(key: &str) -> Vec<u8> {
     result
 }
 
+// Group by the actual Redis slot (including a namespace hash tag), not
+// merely by node. Every payload and its reservation share a DEL.
+fn slot_deletes(keys: impl Iterator<Item = String>) -> Vec<redis::Cmd> {
+    let mut slots = std::collections::BTreeMap::new();
+    for key in keys {
+        let slot = State::<XMODEM>::calculate(hash_input(&key).as_bytes()) % 16384;
+        slots
+            .entry(slot)
+            .or_insert_with(|| redis::cmd("DEL"))
+            .arg(&key)
+            .arg(reservation(&key));
+    }
+    slots.into_values().collect()
+}
+
 impl NamespacedRedisClient {
     /// Reserve a cache miss. Retire an old in-band Loading marker only if
     /// it still matches the one observed by the caller.
@@ -132,23 +147,32 @@ impl NamespacedRedisClient {
                 super::Shared::Cluster(conn) => {
                     // Keep each payload/reservation pair in one slot. Bound
                     // fanout and cancel remaining work on caller timeout.
+                    let commands = slot_deletes(chunk.iter().map(|key| self.key(key)));
+                    // Avoid a task spawn for each key in the common one-row case.
+                    if commands.len() == 1 {
+                        commands[0].query_async::<()>(&mut conn.clone()).await?;
+                        continue;
+                    }
+                    if let [a, b] = commands.as_slice() {
+                        let (mut left, mut right) = (conn.clone(), conn);
+                        let (x, y) = tokio::join!(
+                            a.query_async::<()>(&mut left),
+                            b.query_async::<()>(&mut right)
+                        );
+                        x?;
+                        y?;
+                        continue;
+                    }
                     let mut work = tokio::task::JoinSet::new();
                     let mut error = None;
-                    for key in chunk {
+                    for cmd in commands {
                         if work.len() >= 8 {
                             if let Some(Err(e)) = work.join_next().await.transpose()? {
                                 error = Some(e);
                             }
                         }
                         let mut conn = conn.clone();
-                        let key = self.key(key);
-                        work.spawn(async move {
-                            redis::cmd("DEL")
-                                .arg(&key)
-                                .arg(reservation(&key))
-                                .query_async::<()>(&mut conn)
-                                .await
-                        });
+                        work.spawn(async move { cmd.query_async::<()>(&mut conn).await });
                     }
                     while let Some(result) = work.join_next().await {
                         if let Err(e) = result? {
@@ -168,6 +192,21 @@ impl NamespacedRedisClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deletes_share_only_matching_slots() {
+        let grouped = slot_deletes(
+            ["{ns}:1", "{ns}:2", "{other}:2"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(grouped.len(), 2);
+        let mut sizes = grouped
+            .iter()
+            .map(|cmd| cmd.args_iter().count())
+            .collect::<Vec<_>>();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [3, 5]);
+    }
     #[test]
     fn reservations_follow_redis_hash_tags_without_collisions() {
         for key in [

@@ -29,7 +29,7 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
         (
             r#"let outbox=if let Some(cache)=self.ctx.cache.as_ref(){
                 let queue=roze_ent::CacheOutbox::new(&cache.key(""));
-                cache.prepare_model_queue(||queue.prepare(db)).await?;
+                cache.prepare_model_queue(||async{if cache.is_cluster(){queue.prepare_cluster(db).await}else{queue.prepare(db).await}}).await?;
                 Some((cache,queue))
             }else{None};"#,
             r#"let mut plan=roze_cache::InvalidationPlan::new();
@@ -77,8 +77,8 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
     };
     let prepare = if sharded {
         prepare.replace(
-            "cache.prepare_model_queue(||queue.prepare(db)).await?;",
-            "queue.prepare(db).await?;",
+            "cache.prepare_model_queue(||async{if cache.is_cluster(){queue.prepare_cluster(db).await}else{queue.prepare(db).await}}).await?;",
+            "async{if cache.is_cluster(){queue.prepare_cluster(db).await}else{queue.prepare(db).await}}.await?;",
         )
     } else {
         prepare.to_owned()

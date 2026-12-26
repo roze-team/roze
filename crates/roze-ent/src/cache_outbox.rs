@@ -157,17 +157,123 @@ impl CacheOutbox {
         Ok((changed == 1 && std::time::Instant::now() < until).then_some(until))
     }
 
-    // Called only with the revision upsert's exclusive lock held. Clearing
-    // rolls back with the mutation, including on cancellation or process exit.
-    async fn drain_readers(&self, tx: &DatabaseTransaction) -> Result<()> {
-        let until = std::time::Instant::now() + REVISION_WINDOW;
-        let (scope, key) = self.revision_key();
-        let sql="UPDATE roze_cache_outbox SET lease_token='' WHERE cache_scope=? AND event_id=? AND lease_token<>''";
-        if tx
-            .execute(delivery::stmt(tx, sql, vec![scope.into(), key.into()]))
-            .await?
-            != 0
+    // The scalar UUID remains the epoch. An appended array of fixed-width
+    // counters lets readers validate unrelated keys from one SQL snapshot.
+    // Hash collisions can only cause an extra miss. Keep this hash stable
+    // across releases, including across machines of different word sizes.
+    const BUCKETS: usize = 64;
+    const EPOCH: usize = 36;
+    fn bucket(key: &str) -> usize {
+        let hash = key.bytes().fold(2166136261_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(16777619)
+        });
+        (hash as usize) % Self::BUCKETS
+    }
+
+    pub fn key_revision(version: &str, key: &str) -> String {
+        if version.len() != Self::EPOCH + 4 * Self::BUCKETS || !version.is_ascii() {
+            return version.to_owned();
+        }
+        let start = Self::EPOCH + 4 * Self::bucket(key);
+        let count = &version[start..start + 4];
+        let epoch = &version[..Self::EPOCH];
+        if count == "0000" {
+            epoch.to_owned()
+        } else {
+            format!("{epoch}.{count}")
+        }
+    }
+
+    fn rotate(mut version: String, keys: &[&str]) -> String {
+        let fresh = || Uuid::now_v7().to_string();
+        if version.len() == Self::EPOCH {
+            version.push_str(&"0000".repeat(Self::BUCKETS));
+        }
+        if version.len() != Self::EPOCH + 4 * Self::BUCKETS
+            || !version.is_ascii()
+            || keys.is_empty()
         {
+            return fresh();
+        }
+        let mut dirty = 0_u64;
+        for key in keys {
+            dirty |= 1_u64 << Self::bucket(key);
+        }
+        while dirty != 0 {
+            let start = Self::EPOCH + 4 * dirty.trailing_zeros() as usize;
+            let range = start..start + 4;
+            let Some(next) = u16::from_str_radix(&version[range.clone()], 16)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+            else {
+                return fresh();
+            };
+            version.replace_range(range, &format!("{next:04x}"));
+            dirty &= dirty - 1;
+        }
+        version
+    }
+
+    /// Create the permanent lock row before a business transaction starts.
+    /// InnoDB must not lock a missing key concurrently on first use.
+    pub async fn prepare_cluster(&self, db: &DatabaseConnection) -> Result<()> {
+        self.prepare(db).await?;
+        self.cluster_revision(db).await?;
+        Ok(())
+    }
+
+    // Lock before computing the new snapshot so concurrent disjoint updates
+    // cannot overwrite each other. SQLite serializes writers instead.
+    async fn rotate_locked(
+        &self,
+        tx: &DatabaseTransaction,
+        keys: &[&str],
+        event: Option<(&str, String)>,
+    ) -> Result<()> {
+        let (scope, key) = self.revision_key();
+        let select =
+            "SELECT payload,lease_token FROM roze_cache_outbox WHERE cache_scope=? AND event_id=?";
+        let sql = if tx.get_database_backend() == DbBackend::Sqlite {
+            select.to_owned()
+        } else {
+            format!("{select} FOR UPDATE")
+        };
+        let row = tx
+            .query_one(delivery::stmt(
+                tx,
+                &sql,
+                vec![scope.clone().into(), key.clone().into()],
+            ))
+            .await?;
+        let existed = row.is_some();
+        let (version, drain) = if let Some(row) = row {
+            let active = !row.try_get::<String>("lease_token")?.is_empty();
+            let until = active.then(|| std::time::Instant::now() + REVISION_WINDOW);
+            (Self::rotate(row.try_get("payload")?, keys), until)
+        } else {
+            // An unprepared direct caller races by INSERT, never by overwriting
+            // an unseen grant or a concurrently initialized generation.
+            (Uuid::now_v7().to_string(), None)
+        };
+        let mut sql=String::from("INSERT INTO roze_cache_outbox(cache_scope,event_id,payload,available_at) VALUES (?,?,?,0)");
+        let mut args: Vec<crate::Value> = vec![scope.into(), key.into(), version.clone().into()];
+        if let Some((id, payload)) = event {
+            sql.push_str(",(?,?,?,?)");
+            args.push(self.scope.clone().into());
+            args.push(id.to_owned().into());
+            args.push(payload.into());
+            args.push(delivery::now_ms().into());
+        }
+        if existed {
+            if tx.get_database_backend() == DbBackend::MySql {
+                sql.push_str(" ON DUPLICATE KEY UPDATE payload=?,lease_token=''");
+                args.push(version.into());
+            } else {
+                sql.push_str(" ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload,lease_token=''");
+            }
+        }
+        tx.execute(delivery::stmt(tx, &sql, args)).await?;
+        if let Some(until) = drain {
             while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
                 tokio::time::sleep(left).await;
             }
@@ -175,52 +281,33 @@ impl CacheOutbox {
         Ok(())
     }
 
-    /// Autocommit repositories have already written SQL. Rotate before
-    /// acknowledging the call. Use ModelClient transactions for crash safety.
+    /// Global rotation for callers without an exact deletion plan.
     pub async fn advance_cluster_revision(&self, db: &DatabaseConnection) -> Result<()> {
-        let (scope, key) = self.revision_key();
-        let id = Uuid::now_v7().to_string();
-        let mut params = vec![scope.into(), key.into(), id.clone().into()];
-        let sql=match db.get_database_backend(){
-            DbBackend::MySql=>{ params.push(id.into()); "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON DUPLICATE KEY UPDATE payload=?" },
-            _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload"
-        };
+        self.advance_cluster_keys(db, std::iter::empty()).await
+    }
+
+    /// Autocommit writes rotate separately. Use a transaction for crash safety.
+    pub async fn advance_cluster_keys<'a>(
+        &self,
+        db: &DatabaseConnection,
+        keys: impl Iterator<Item = &'a str> + Send,
+    ) -> Result<()> {
+        let keys = keys.collect::<Vec<_>>();
         let tx = db.begin().await?;
-        tx.execute(delivery::stmt(&tx, sql, params)).await?;
-        self.drain_readers(&tx).await?;
+        self.rotate_locked(&tx, &keys, None).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Rotate the fence and persist the deletion plan in one statement.
-    /// The revision row serializes even transactions touching disjoint rows.
     pub async fn enqueue_cluster<'a>(
         &self,
         tx: &DatabaseTransaction,
         keys: impl Iterator<Item = &'a str> + Send,
     ) -> Result<CacheReceipt> {
-        let (scope, key) = self.revision_key();
+        let keys = keys.collect::<Vec<_>>();
         let id = Uuid::now_v7().to_string();
-        let payload = serde_json::to_string(&keys.collect::<Vec<_>>())?;
-        let suffix = match tx.get_database_backend() {
-            DbBackend::MySql => "ON DUPLICATE KEY UPDATE payload=?",
-            _ => "ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload",
-        };
-        let sql=format!("INSERT INTO roze_cache_outbox(cache_scope,event_id,payload,available_at) VALUES (?,?,?,0),(?,?,?,?) {suffix}");
-        let mut params = vec![
-            scope.into(),
-            key.into(),
-            id.clone().into(),
-            self.scope.clone().into(),
-            id.clone().into(),
-            payload.into(),
-            delivery::now_ms().into(),
-        ];
-        if tx.get_database_backend() == DbBackend::MySql {
-            params.push(id.clone().into());
-        }
-        tx.execute(delivery::stmt(tx, &sql, params)).await?;
-        self.drain_readers(tx).await?;
+        let payload = serde_json::to_string(&keys)?;
+        self.rotate_locked(tx, &keys, Some((&id, payload))).await?;
         Ok(CacheReceipt(id))
     }
 
@@ -350,6 +437,29 @@ mod tests {
     use super::*;
     use crate::PoolOptions;
 
+    #[test]
+    fn collisions_and_wrap_never_reuse_a_tag() {
+        let base = Uuid::now_v7().to_string();
+        let other = (0..10000)
+            .map(|i| i.to_string())
+            .find(|k| CacheOutbox::bucket(k) == CacheOutbox::bucket("a"))
+            .unwrap();
+        let mut changed = CacheOutbox::rotate(base.clone(), &["a", "a", &other]);
+        assert_eq!(
+            CacheOutbox::key_revision(&changed, "a"),
+            format!("{base}.0001")
+        );
+        assert_eq!(
+            CacheOutbox::key_revision(&changed, &other),
+            format!("{base}.0001")
+        );
+        let start = 36 + 4 * CacheOutbox::bucket("a");
+        changed.replace_range(start..start + 4, "ffff");
+        let rotated = CacheOutbox::rotate(changed, &["a"]);
+        assert_ne!(CacheOutbox::key_revision(&rotated, "a"), base);
+        assert_eq!(rotated.len(), 36);
+    }
+
     #[tokio::test]
     async fn cluster_fence_survives_ack_and_rolls_back_with_mutation() -> Result<()> {
         let db = DatabaseConnection::connect(
@@ -376,6 +486,15 @@ mod tests {
             tx.commit().await?;
             let after = q.cluster_revision(&db).await?;
             assert_ne!(before, after);
+            assert_ne!(
+                CacheOutbox::key_revision(&before, "a"),
+                CacheOutbox::key_revision(&after, "a")
+            );
+            assert_eq!(
+                CacheOutbox::key_revision(&before, "b"),
+                CacheOutbox::key_revision(&after, "b")
+            );
+            assert!(q.grant_cluster_revision(&db, &before).await?.is_none());
             q.acknowledge(&db, &receipt).await?;
             assert_eq!(after, q.cluster_revision(&db).await?);
             assert!(!q.pending(&db).await?);

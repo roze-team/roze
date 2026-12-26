@@ -213,6 +213,7 @@ impl RedisCache {
                     .as_ref()
                     .filter(|obs| Instant::now() >= obs.retry)
                     .map(|obs| obs.version.clone());
+                let attempted = candidate.is_some();
                 if let Some(version) = candidate {
                     if let Some(until) = grant(version.clone()).await? {
                         if Instant::now() < until {
@@ -229,7 +230,10 @@ impl RedisCache {
                 let mut state = self.lease.0.lock().unwrap();
                 let now = Instant::now();
                 let retry = match state.as_ref() {
-                    Some(obs) if obs.version != version => now + Duration::from_millis(40),
+                    // A delayed grant also indicates contention. Avoid a grant UPDATE
+                    // on every read when the primary is already saturated.
+                    Some(obs) if obs.version != version => now + Duration::from_millis(120),
+                    Some(_) if attempted => now + Duration::from_millis(6),
                     Some(obs) => obs.retry,
                     None => now,
                 };

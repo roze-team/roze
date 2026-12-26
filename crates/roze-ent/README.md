@@ -183,12 +183,21 @@ the cache and rotate the epoch before resuming.
 ### Redis Cluster and partitions
 
 Generated cluster transactions atomically write the deletion plan and
-a fresh namespace revision on the SQL primary. Redis payload tags include
-both the executing replication ID and this revision. An isolated old
-primary can keep accepting writes or complete a delayed fill. Its previous
-tags cannot satisfy a read that starts after a SQL commit. A write makes
-unrelated entries in that namespace cold too. Successful autocommit writes
-rotate the revision separately, so use transactions for crash safety.
+a revision snapshot on the SQL primary. A single permanent row stores a
+UUID epoch followed by 64 four-digit hexadecimal counters. A legacy scalar
+UUID represents all-zero counters. Each exact invalidation key selects a
+bucket using FNV-1a over its UTF-8 bytes. Advance each touched bucket once
+under the row lock, including old and new lookup keys. A collision evicts
+extra entries. Counter overflow or an unknown key set rotates the epoch.
+The bucket count, encoding and hash are part of the wire protocol.
+
+Use prepare_cluster before the first transaction. The generated reader
+derives the key revision from the snapshot and checks it together with
+the executing Redis replication ID. A stale primary or delayed fill cannot
+supply an old tag for a changed bucket after commit. Unrelated buckets
+remain warm. Deletes group payloads and reservations by actual Redis slot
+in chunks of 128 keys. The one- and two-slot paths avoid spawning tasks.
+Autocommit writes rotate separately, so use transactions for crash safety.
 
 Concurrent cluster readers on one cache instance share the entire lookup
 for a given model key and result type, including the revision query,
@@ -202,8 +211,10 @@ share only the revision check under the same admission rule.
 After an initial SELECT, the next reader can conditionally mark the
 same revision row on the SQL primary. A successful grant allows sequential
 and different-key hits for 12 ms measured from before the request. A slow
-or rejected grant cannot extend this window. A changed version suppresses
-new grants for 40 ms, leaving batched SELECTs on the write-heavy path.
+or rejected grant cannot extend this window. A version change suppresses new grants
+for 120 ms, leaving batched SELECTs on the write-heavy path. If a grant
+misses its deadline but SQL still reports the same version, retry after
+6 ms instead. Neither backoff authorizes any cache hit.
 A writer with a marked row holds its exclusive lock for one full window
 before commit. The marker survives disconnection and rollback. Only the
 first writer after a grant pays this wait, even if readers have exited.

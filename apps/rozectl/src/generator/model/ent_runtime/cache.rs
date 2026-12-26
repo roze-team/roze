@@ -75,6 +75,7 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                                 let queue=roze_ent::CacheOutbox::new(&cache.key(""));
                                 let db=ctx.write_db()?;
                                 let revision=cache.leased_model_revision(||queue.cluster_revision(db),|version|{{let queue=&queue;async move{{queue.grant_cluster_revision(db,&version).await}}}}).await?;
+                                let revision=roze_ent::CacheOutbox::key_revision(&revision,&key);
                                 cache.get_or_set_model_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),&revision,||self.{method}_primary(value)).await
                             }}).await;
                         }}
@@ -123,8 +124,8 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                         if cache.is_cluster(){{
                             let queue=roze_ent::CacheOutbox::new(&cache.key(""));
                             let db=ctx.write_db()?;
-                            cache.prepare_model_queue(||queue.prepare(db)).await?;
-                            queue.advance_cluster_revision(db).await?;
+                            cache.prepare_model_queue(||queue.prepare_cluster(db)).await?;
+                            queue.advance_cluster_keys(db,plan.keys()).await?;
                         }}
                         cache.invalidate(&plan).await?;
                     }},

@@ -70,6 +70,8 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
                 cache: Some(split),
             };
             let old = queue.cluster_revision(&ctx.db).await?;
+            let untouched = roze_cache::model_cache_key("ent_test_users", "id", 79);
+            assert!(users.find_by_id(79).await?.is_none());
             let previous = users.find_by_id(77).await?.unwrap();
             let delayed = roze_cache::model_cache_key("ent_test_users", "name", "fault");
             // Hold a completed old lookup open across the other cluster's
@@ -121,7 +123,24 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
                 .await?;
             assert_eq!(late.unwrap().score, Some(1));
             assert!(!queue.pending(&ctx.db).await?);
-            assert_ne!(old, queue.cluster_revision(&ctx.db).await?);
+            let new = queue.cluster_revision(&ctx.db).await?;
+            for changed in [&row, &missing, &delayed] {
+                assert_ne!(
+                    roze_ent::CacheOutbox::key_revision(&old, changed),
+                    roze_ent::CacheOutbox::key_revision(&new, changed)
+                );
+            }
+            assert_eq!(
+                roze_ent::CacheOutbox::key_revision(&old, &untouched),
+                roze_ent::CacheOutbox::key_revision(&new, &untouched)
+            );
+            let before = svc::read_counts().1;
+            assert!(users.find_by_id(79).await?.is_none());
+            assert_eq!(
+                before,
+                svc::read_counts().1,
+                "unrelated negative entry reloaded"
+            );
             for k in [&row, &missing, &delayed] {
                 assert!(cache.get_json::<serde_json::Value>(k).await?.is_some());
             }

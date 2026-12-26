@@ -278,7 +278,7 @@ async fn main() -> anyhow::Result<()> {
         cache.revoke_model_cache().await;
         assert!(users.find_by_id(1).await?.is_some());
         if cache.is_cluster() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(135)).await;
             let mut saved = 0;
             let before = svc::read_counts().0;
             for _ in 0..64 {
@@ -703,7 +703,7 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
     let key = "model:bench:hot";
     for fast in [false, true] {
         let rev = if fast && cache.is_cluster() {
-            queue.cluster_revision(&db).await?
+            roze_ent::CacheOutbox::key_revision(&queue.cluster_revision(&db).await?, key)
         } else {
             String::new()
         };
@@ -743,6 +743,7 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
                                     },
                                 )
                                 .await?;
+                            revision = roze_ent::CacheOutbox::key_revision(&revision, key);
                             true
                         } else if fast {
                             cache
