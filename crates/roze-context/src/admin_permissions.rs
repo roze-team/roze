@@ -109,6 +109,10 @@ mod admin_permission_propagation_tests {
             tenant: None,
         });
         for name in ["merchant:context:list", "merchant:context:select"] {
+            assert!(!admin.with_permissions(["*:*:*"]).has_permissions([name]));
+            assert!(admin
+                .with_permissions(["*:*:*", name])
+                .has_permissions([name]));
             assert!(!admin
                 .with_permissions(["*:*:*"])
                 .permissions()

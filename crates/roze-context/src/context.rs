@@ -406,8 +406,8 @@ impl Context {
     }
 
     /// Checks every required permission. With the admin-permissions feature,
-    /// only a verified admin identity with the full marker can match any named
-    /// permission. Authenticate callers before constructing the context.
+    /// the full admin marker covers named permissions except self-service
+    /// merchant context selection. Authenticate callers before building the context.
     pub fn has_permissions<I, S>(&self, required: I) -> bool
     where
         I: IntoIterator<Item = S>,
@@ -416,7 +416,16 @@ impl Context {
         let permissions = self.stored_permissions();
         #[cfg(feature = "admin-permissions")]
         if self.is_full_admin(&permissions) {
-            return required.into_iter().all(|p| !p.as_ref().trim().is_empty());
+            return required.into_iter().all(|required| {
+                let name = required.as_ref();
+                match name.trim() {
+                    "" => false,
+                    "merchant:context:list" | "merchant:context:select" => {
+                        permissions.iter().any(|p| p == name)
+                    }
+                    _ => true,
+                }
+            });
         }
         required
             .into_iter()
