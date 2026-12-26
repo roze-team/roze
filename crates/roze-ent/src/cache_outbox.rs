@@ -87,6 +87,92 @@ impl CacheOutbox {
         (format!("!{scope}"), format!("gate{tail}"))
     }
 
+    // A SQL generation is independent of Redis topology. Cluster readers
+    // verify it even if a partition still serves the old primary's data.
+    fn revision_key(&self) -> (String, String) {
+        let (scope, tail) = self.scope.split_at(self.scope.len().min(511));
+        (format!("!{scope}"), format!("revision{tail}"))
+    }
+
+    pub async fn cluster_revision(&self, db: &DatabaseConnection) -> Result<String> {
+        let (scope, key) = self.revision_key();
+        let read = || {
+            db.query_one(delivery::stmt(
+                db,
+                "SELECT payload FROM roze_cache_outbox WHERE cache_scope=? AND event_id=?",
+                vec![scope.clone().into(), key.clone().into()],
+            ))
+        };
+        match read().await {
+            Ok(Some(row)) => return Ok(row.try_get("payload")?),
+            Ok(None) => {}
+            Err(_) => self.prepare(db).await?,
+        }
+        let sql=match db.get_database_backend(){
+            DbBackend::MySql=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON DUPLICATE KEY UPDATE payload=payload",
+            _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON CONFLICT(cache_scope,event_id) DO NOTHING",
+        };
+        db.execute(delivery::stmt(
+            db,
+            sql,
+            vec![
+                scope.clone().into(),
+                key.clone().into(),
+                Uuid::now_v7().to_string().into(),
+            ],
+        ))
+        .await?;
+        Ok(read()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing cache revision"))?
+            .try_get("payload")?)
+    }
+
+    /// Autocommit repositories have already written SQL. Rotate before
+    /// acknowledging the call. Use ModelClient transactions for crash safety.
+    pub async fn advance_cluster_revision(&self, db: &DatabaseConnection) -> Result<()> {
+        let (scope, key) = self.revision_key();
+        let id = Uuid::now_v7().to_string();
+        let mut params = vec![scope.into(), key.into(), id.clone().into()];
+        let sql=match db.get_database_backend(){
+            DbBackend::MySql=>{ params.push(id.into()); "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON DUPLICATE KEY UPDATE payload=?" },
+            _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload"
+        };
+        db.execute(delivery::stmt(db, sql, params)).await?;
+        Ok(())
+    }
+
+    /// Rotate the fence and persist the deletion plan in one statement.
+    /// The revision row serializes even transactions touching disjoint rows.
+    pub async fn enqueue_cluster<'a>(
+        &self,
+        tx: &DatabaseTransaction,
+        keys: impl Iterator<Item = &'a str> + Send,
+    ) -> Result<CacheReceipt> {
+        let (scope, key) = self.revision_key();
+        let id = Uuid::now_v7().to_string();
+        let payload = serde_json::to_string(&keys.collect::<Vec<_>>())?;
+        let suffix = match tx.get_database_backend() {
+            DbBackend::MySql => "ON DUPLICATE KEY UPDATE payload=?",
+            _ => "ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload",
+        };
+        let sql=format!("INSERT INTO roze_cache_outbox(cache_scope,event_id,payload,available_at) VALUES (?,?,?,0),(?,?,?,?) {suffix}");
+        let mut params = vec![
+            scope.into(),
+            key.into(),
+            id.clone().into(),
+            self.scope.clone().into(),
+            id.clone().into(),
+            payload.into(),
+            delivery::now_ms().into(),
+        ];
+        if tx.get_database_backend() == DbBackend::MySql {
+            params.push(id.clone().into());
+        }
+        tx.execute(delivery::stmt(tx, &sql, params)).await?;
+        Ok(CacheReceipt(id))
+    }
+
     async fn mysql_gate(&self, db: &dyn ConnectionTrait) -> Result<()> {
         let (scope, key) = self.mysql_lock_key();
         let sql = "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,'[]') ON DUPLICATE KEY UPDATE payload='[]'";
@@ -212,6 +298,36 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use crate::PoolOptions;
+
+    #[tokio::test]
+    async fn cluster_fence_survives_ack_and_rolls_back_with_mutation() -> Result<()> {
+        let db = DatabaseConnection::connect(
+            "sqlite::memory:",
+            PoolOptions {
+                max: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let q = CacheOutbox::new("cluster:");
+        let initial = q.cluster_revision(&db).await?;
+        let tx = db.begin().await?;
+        q.enqueue_cluster(&tx, ["a"].into_iter()).await?;
+        tx.rollback().await?;
+        assert_eq!(initial, q.cluster_revision(&db).await?);
+        for _ in 0..2 {
+            let before = q.cluster_revision(&db).await?;
+            let tx = db.begin().await?;
+            let receipt = q.enqueue_cluster(&tx, ["a"].into_iter()).await?;
+            tx.commit().await?;
+            let after = q.cluster_revision(&db).await?;
+            assert_ne!(before, after);
+            q.acknowledge(&db, &receipt).await?;
+            assert_eq!(after, q.cluster_revision(&db).await?);
+            assert!(!q.pending(&db).await?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn mysql_lock_key_is_disjoint_and_preserves_full_length_scopes() {

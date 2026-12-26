@@ -12,7 +12,7 @@ pub use layered::LayeredCache;
 
 mod commit;
 mod permit;
-pub use commit::{invalidate_after_commit, PostCommitInvalidationError};
+pub use commit::{deliver_after_commit, invalidate_after_commit, PostCommitInvalidationError};
 pub use roze_config::CacheConfig;
 use roze_redis::{namespace_key, NamespacedRedisClient, RedisClient};
 use roze_singleflight::SingleFlightGroup;
@@ -23,6 +23,9 @@ pub struct RedisCache {
     client: NamespacedRedisClient,
     config: CacheConfig,
     flights: SingleFlightGroup,
+    revisions: std::sync::Arc<permit::ReadBatch<String>>,
+    primary_reads: std::sync::Arc<permit::PrimaryReads>,
+    prepared: std::sync::Arc<tokio::sync::OnceCell<()>>,
     pending: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, uuid::Uuid>>>,
 }
 
@@ -170,6 +173,9 @@ impl RedisCache {
             config: config.clone(),
             flights: SingleFlightGroup::new(),
             pending: Default::default(),
+            revisions: Default::default(),
+            primary_reads: Default::default(),
+            prepared: Default::default(),
         })
     }
 
@@ -338,6 +344,23 @@ impl RedisCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
     {
+        self.get_or_set_model_option(key, ttl, negative_ttl, "", loader)
+            .await
+    }
+
+    pub async fn get_or_set_model_option<T, F, Fut>(
+        &self,
+        key: &str,
+        ttl: Option<Duration>,
+        negative_ttl: Option<Duration>,
+        revision: &str,
+        loader: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
+    {
         // Never expose a reservation in a key read by legacy clients.
         // Only a reservation owner can populate the cache. Other processes poll
         // briefly, then load without publishing if the leader stalled.
@@ -363,7 +386,8 @@ impl RedisCache {
                 use roze_redis::ModelLookup;
                 match tokio::time::timeout(
                     permit::IO,
-                    self.client.lookup_model::<CachedEnvelope<T>>(key, &token),
+                    self.client
+                        .lookup_model_at::<CachedEnvelope<T>>(key, &token, revision),
                 )
                 .await
                 {
@@ -422,7 +446,7 @@ impl RedisCache {
                 let _ = tokio::time::timeout(
                     permit::IO,
                     self.client
-                        .finish_model(key, &token, Some((&envelope, expiry))),
+                        .finish_model_at(key, &token, Some((&envelope, expiry)), revision),
                 )
                 .await;
             } else {
@@ -438,7 +462,8 @@ impl RedisCache {
             if model {
                 let _ = tokio::time::timeout(
                     permit::IO,
-                    self.client.finish_model::<()>(key, &token, None),
+                    self.client
+                        .finish_model_at::<()>(key, &token, None, revision),
                 )
                 .await;
             } else {
@@ -513,6 +538,9 @@ mod tests {
             config,
             flights: SingleFlightGroup::new(),
             pending: Default::default(),
+            revisions: Default::default(),
+            primary_reads: Default::default(),
+            prepared: Default::default(),
         }
     }
 

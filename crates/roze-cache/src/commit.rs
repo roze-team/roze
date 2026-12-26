@@ -61,3 +61,100 @@ where
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
 }
+
+/// Keep a successful Redis delete independent from a slow SQL acknowledgement.
+/// No stage retries a business mutation. Both stages are idempotent.
+pub async fn deliver_after_commit<D, DF, A, AF>(
+    plan: &InvalidationPlan,
+    mut delete: D,
+    mut ack: A,
+) -> Result<(), PostCommitInvalidationError>
+where
+    D: FnMut() -> DF,
+    DF: Future<Output = anyhow::Result<usize>>,
+    A: FnMut() -> AF,
+    AF: Future<Output = anyhow::Result<()>>,
+{
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let mut deleted = false;
+    let mut delays = [5, 15].into_iter();
+    for ms in [100, 200, 400] {
+        let result = async {
+            if !deleted {
+                tokio::time::timeout(Duration::from_millis(ms), delete()).await??;
+                deleted = true;
+            }
+            tokio::time::timeout(Duration::from_millis(ms * 2), ack()).await??;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(source) => match delays.next() {
+                Some(delay) => tokio::time::sleep(Duration::from_millis(delay)).await,
+                None => {
+                    return Err(PostCommitInvalidationError {
+                        plan: plan.clone(),
+                        source,
+                    })
+                }
+            },
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn congested_delete_succeeds_before_ack_and_does_not_repeat_mutation() {
+        let mut calls = 0;
+        let mut acks = 0;
+        deliver_after_commit(
+            &InvalidationPlan::new().key("test"),
+            || {
+                calls += 1;
+                async {
+                    tokio::time::sleep(Duration::from_millis(145)).await;
+                    Ok(1)
+                }
+            },
+            || {
+                acks += 1;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((calls, acks), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn slow_ack_never_repeats_redis_delete() {
+        let mut deletes = 0;
+        let mut acks = 0;
+        deliver_after_commit(
+            &InvalidationPlan::new().key("test"),
+            || {
+                deletes += 1;
+                async { Ok(1) }
+            },
+            || {
+                acks += 1;
+                let n = acks;
+                async move {
+                    if n == 1 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((deletes, acks), (1, 2));
+    }
+}

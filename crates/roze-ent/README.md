@@ -130,7 +130,9 @@ for db in database_runtime.primaries() {
 
 The business transaction appends an immutable deletion plan before commit.
 Rollback discards both. After commit the client tries deletion and acknowledgement
-up to three times with a 100 ms timeout per attempt and 5 ms then 15 ms backoff. An error downcastable to
+up to three times with 5 ms then 15 ms backoff. The Redis budgets are
+100/200/400 ms. SQL acknowledgement gets 200/400/800 ms. A successful
+deletion is remembered for the remaining attempts. An error downcastable to
 `roze_cache::PostCommitInvalidationError` means SQL already committed. Never
 repeat the mutation. Recovery runs immediately at startup. Idle polls back off from 250 ms
 to two seconds. Each worker reads up to 32 due IDs and claims up to four
@@ -147,7 +149,7 @@ Keep the old workers and database table until plans are acknowledged on rollback
 
 ### Model read permits
 
-A warm hit uses two Redis scripts. Each checks the executing primary's
+A standalone warm hit uses two Redis scripts. Each checks the executing primary's
 replication ID via INFO replication. Allow INFO, EVAL, GET, SET, DEL and
 PTTL. Missing identity or Redis errors bypass the model cache. A promoted
 replica cannot reuse its predecessor's permits or publish its pending fills.
@@ -158,7 +160,9 @@ mismatched entries count as cold misses.
 Use a distinct namespace per independent database. One reader reserves a
 200 ms permit, checks the outbox under the SQL gate and promotes the nonce
 without extending its TTL. Peers retry after 1 and 2 ms before falling back
-to SQL. A pending plan blocks refresh for at most 10 ms per check.
+to SQL. Concurrent primary fallbacks for the same key and result type
+can share a query only if they arrived before it started. Non-sharded
+transactions prepare the queue once per cache instance. A pending plan blocks refresh for at most 10 ms per check.
 
 Before commit the generated writer takes the same SQL gate and writes
 the outbox event while revoking the permit in parallel. MySQL retains one
@@ -169,12 +173,30 @@ backlog. PostgreSQL and SQLite convert a transient gate into the event. Permit I
 has a 50 ms timeout. If deletion is unconfirmed the writer waits out the
 200 ms lifetime under the gate. Direct outbox users must also revoke under
 the gate before committing. This requires working expiration and a single
-serving primary per slot. For split brain, same-ID restores or external
-writes bypass the cache and rotate the epoch before resuming.
+serving standalone primary. For same-ID restores or external writes bypass
+the cache and rotate the epoch before resuming.
+
+### Redis Cluster and partitions
+
+Generated cluster transactions atomically write the deletion plan and
+a fresh namespace revision on the SQL primary. Redis payload tags include
+both the executing replication ID and this revision. An isolated old
+primary can keep accepting writes or complete a delayed fill. Its previous
+tags cannot satisfy a read that starts after a SQL commit. A write makes
+unrelated entries in that namespace cold too. Successful autocommit writes
+rotate the revision separately, so use transactions for crash safety.
+
+Concurrent readers batch revision queries. Membership closes before the
+SQL statement starts. A lone reader needs a primary query on every hit.
+If the authority is unavailable the read must wait or fail. Keep one
+authoritative SQL primary and one Redis topology per namespace and give
+each shard an independent cache instance. Keep reserved `!` rows on all
+backends. Drain older writers and rotate the epoch as described below
+before enabling reads after upgrades, restores or topology changes.
 
 Set `ROZECTL_ENT_BENCH=1` on a live generated-service test with a dedicated
 database and Redis. The benchmark compares 4,000 hot reads at concurrency
-eight with and without per-read SQL checks, reports throughput, P95,
+eight using individual SQL checks versus the topology-specific path. It reports throughput, P95,
 renewal checks and fallback queries, then drains 256 plans with two consumers.
 A check counts a guard acquisition, which can issue multiple SQL statements.
 The benchmark also exercises the gate in both directions.
@@ -182,6 +204,11 @@ The benchmark also exercises the gate in both directions.
 On isolated test instances set `ROZECTL_ENT_MIXED_BENCH=1` for eight readers
 and two writers (4,000 reads and 200 transactions). The fixture checks
 each read against writes acknowledged before that read began.
+Add `ROZECTL_ENT_HEAVY=1` for 32 readers and eight writers (16,000 reads
+and 800 transactions). Use `ROZECTL_ENT_FAULT=split` with a cluster and
+`ROZECTL_SPLIT_SEEDS` pointing at another independent writable test
+cluster. This models two divergent views of the same keys and exercises
+both directions without changing the cluster election policy.
 
 For fault injection use a fresh `ROZECTL_CHILD_NAMESPACE={test}:run-id`.
 With `ROZECTL_ENT_FAULT=pause`, wait for `READY pause`, issue

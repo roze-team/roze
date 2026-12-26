@@ -98,14 +98,24 @@ impl NamespacedRedisClient {
         key: &str,
         nonce: &str,
     ) -> anyhow::Result<ModelLookup<T>> {
+        self.lookup_model_at(key, nonce, "").await
+    }
+
+    pub async fn lookup_model_at<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        nonce: &str,
+        revision: &str,
+    ) -> anyhow::Result<ModelLookup<T>> {
         const READ: &str = primary!(
             r#"
+            id=id..ARGV[2]
             local tag=redis.call('GET',KEYS[2])
             if tag==id then
                 local v=redis.call('GET',KEYS[1])
                 if v then return {1,v} end
             end
-            if tag and string.sub(tag,1,41)==id..':' then return {2,''} end
+            if tag and string.sub(tag,1,#id+1)==id..':' then return {2,''} end
             redis.call('DEL',KEYS[1])
             redis.call('SET',KEYS[2],id..':'..ARGV[1],'PX',30000)
             return {0,''}
@@ -119,7 +129,8 @@ impl NamespacedRedisClient {
                     .arg(2)
                     .arg(&key)
                     .arg(reservation(&key))
-                    .arg(nonce),
+                    .arg(nonce)
+                    .arg(revision),
             )
             .await?;
         Ok(match status {
@@ -135,8 +146,19 @@ impl NamespacedRedisClient {
         nonce: &str,
         entry: Option<(&T, Duration)>,
     ) -> anyhow::Result<bool> {
+        self.finish_model_at(key, nonce, entry, "").await
+    }
+
+    pub async fn finish_model_at<T: Serialize>(
+        &self,
+        key: &str,
+        nonce: &str,
+        entry: Option<(&T, Duration)>,
+        revision: &str,
+    ) -> anyhow::Result<bool> {
         const FINISH: &str = primary!(
             r#"
+            id=id..ARGV[4]
             if redis.call('GET',KEYS[2])~=id..':'..ARGV[1] then return 0 end
             redis.call('DEL',KEYS[2])
             if ARGV[3]=='0' then return 0 end
@@ -162,7 +184,8 @@ impl NamespacedRedisClient {
                     .arg(reservation(&key))
                     .arg(nonce)
                     .arg(value)
-                    .arg(ms),
+                    .arg(ms)
+                    .arg(revision),
             )
             .await?)
     }

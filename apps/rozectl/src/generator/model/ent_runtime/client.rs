@@ -29,25 +29,25 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
         (
             r#"let outbox=if let Some(cache)=self.ctx.cache.as_ref(){
                 let queue=roze_ent::CacheOutbox::new(&cache.key(""));
-                queue.pending(db).await?;
+                cache.prepare_model_queue(||queue.prepare(db)).await?;
                 Some((cache,queue))
             }else{None};"#,
             r#"let mut plan=roze_cache::InvalidationPlan::new();
             for key in pending.into_inner().unwrap_or_else(|e|e.into_inner()) {plan=plan.key(key)}
             let delivery=match outbox {
                 Some((cache,queue)) if !plan.is_empty()=>{
-                    let receipt=queue.enqueue_for_commit(&tx,plan.keys(),cache.revoke_model_cache()).await?;
+                    let receipt=if cache.is_cluster(){
+                        queue.enqueue_cluster(&tx,plan.keys()).await?
+                    }else{
+                        queue.enqueue_for_commit(&tx,plan.keys(),cache.revoke_model_cache()).await?
+                    };
                     Some((cache,queue,receipt))
                 }
                 _=>None,
             };
             tx.commit().await?;
             if let Some((cache,queue,receipt))=delivery {
-                roze_cache::invalidate_after_commit(&plan, || async {
-                    let count=cache.invalidate(&plan).await?;
-                    queue.acknowledge(db,&receipt).await?;
-                    Ok(count)
-                }).await?;
+                roze_cache::deliver_after_commit(&plan, || cache.invalidate(&plan), ||queue.acknowledge(db,&receipt)).await?;
             }"#,
             r#"pub async fn start_cache_recovery(db:&roze_ent::DatabaseConnection,cache:&roze_cache::RedisCache)->anyhow::Result<roze_ent::CacheRecovery>{
                 let queue=roze_ent::CacheOutbox::new(&cache.key(""));
@@ -74,6 +74,14 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
         )
     } else {
         ("", "tx.commit().await?;", "")
+    };
+    let prepare = if sharded {
+        prepare.replace(
+            "cache.prepare_model_queue(||queue.prepare(db)).await?;",
+            "queue.prepare(db).await?;",
+        )
+    } else {
+        prepare.to_owned()
     };
     let bound="F: for<'tx> FnOnce(TransactionModelClient<'tx>)->std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<T>>+Send+'tx>>+Send,T:Send";
     let shard = if sharded {

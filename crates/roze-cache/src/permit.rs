@@ -38,3 +38,141 @@ impl RedisCache {
         }
     }
 }
+
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
+
+type Erased = dyn Any + Send + Sync;
+type Active = HashMap<(TypeId, String), Weak<Erased>>;
+#[derive(Debug, Default)]
+pub(crate) struct PrimaryReads(Mutex<Active>);
+
+impl PrimaryReads {
+    fn batch<T: Send + Sync + 'static>(&self, key: &str) -> Arc<ReadBatch<T>> {
+        let id = (TypeId::of::<T>(), key.to_owned());
+        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = slots
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .and_then(|v| v.downcast::<ReadBatch<T>>().ok())
+        {
+            return batch;
+        }
+        if slots.len() >= 256 {
+            slots.retain(|_, v| v.strong_count() != 0);
+        }
+        let batch = Arc::new(ReadBatch::<T>::default());
+        if slots.len() < 256 {
+            slots.insert(id, Arc::downgrade(&(batch.clone() as Arc<Erased>)));
+        }
+        batch
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadBatch<T> {
+    next: std::sync::atomic::AtomicU64,
+    result: tokio::sync::Mutex<(u64, Option<T>)>,
+}
+
+impl<T> Default for ReadBatch<T> {
+    fn default() -> Self {
+        Self {
+            next: Default::default(),
+            result: Default::default(),
+        }
+    }
+}
+impl<T: Clone> ReadBatch<T> {
+    async fn sample<F, Fut>(&self, read: F) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ticket = self.next.fetch_add(1, SeqCst);
+        let mut state = self.result.lock().await;
+        if ticket >= state.0 {
+            // Freeze membership BEFORE starting the query. Late readers must
+            // never join a snapshot taken before an acknowledged commit.
+            let end = self.next.load(SeqCst);
+            let value = read().await?;
+            *state = (end, Some(value));
+        }
+        Ok(state.1.as_ref().expect("completed SQL sample").clone())
+    }
+}
+
+impl RedisCache {
+    pub async fn model_primary<T, F, Fut>(&self, key: &str, read: F) -> anyhow::Result<Option<T>>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<T>>>,
+    {
+        self.primary_reads.batch(key).sample(read).await
+    }
+
+    pub fn is_cluster(&self) -> bool {
+        !self.config.cluster_urls.is_empty()
+    }
+
+    /// One physical SQL primary per cache namespace. Never memoize errors.
+    pub async fn prepare_model_queue<F, Fut>(&self, prepare: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        self.prepared.get_or_try_init(prepare).await.map(|_| ())
+    }
+
+    pub async fn model_revision<F, Fut>(&self, read: F) -> anyhow::Result<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<String>>,
+    {
+        self.revisions.sample(read).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn primary_batches_are_scoped_by_key_and_type_and_drop_after_use() {
+        let active = PrimaryReads::default();
+        let a = active.batch::<String>("a");
+        let b = active.batch::<String>("b");
+        assert!(Arc::ptr_eq(&a, &active.batch::<String>("a")));
+        assert!(!Arc::ptr_eq(&a, &b));
+        let other = active.batch::<u64>("a");
+        assert!(Arc::ptr_eq(&a, &active.batch::<String>("a")));
+        let weak = Arc::downgrade(&a);
+        drop((a, b, other));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn late_readers_require_a_new_sample_and_share_it() {
+        let batch = ReadBatch::<String>::default();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let first = batch.sample(|| async {
+            recv.await?;
+            Ok("old".into())
+        });
+        let second = batch.sample(|| async { Ok("new".into()) });
+        let third = batch.sample(|| async { anyhow::bail!("should share second snapshot") });
+        let (a, b, c, _) = tokio::join!(biased;first,second,third,async{send.send(()).unwrap()});
+        assert_eq!(
+            (a.unwrap(), b.unwrap(), c.unwrap()),
+            ("old".into(), "new".into(), "new".into())
+        );
+        assert!(batch
+            .sample(|| async { anyhow::bail!("unavailable") })
+            .await
+            .is_err());
+    }
+}

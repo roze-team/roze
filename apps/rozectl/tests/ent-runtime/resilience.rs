@@ -47,6 +47,89 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     match mode {
+        "split" => {
+            // Independent writable clusters with identical keys and no shared
+            // replication stream. Neither side observes the other's DEL.
+            let seeds = std::env::var("ROZECTL_SPLIT_SEEDS")?
+                .split(',')
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let other = roze_cache::RedisCache::connect(&roze_cache::CacheConfig {
+                url: seeds[0].clone(),
+                cluster_urls: seeds,
+                namespace: std::env::var("ROZECTL_CHILD_NAMESPACE")?,
+                default_ttl_secs: 120,
+            })
+            .await?;
+            assert!(cache.is_cluster() && other.is_cluster());
+            assert_eq!(cache.key(""), other.key(""));
+            let mut split = svc::TestCache::default();
+            split.live = Some(other);
+            let peer = svc::ServiceContext {
+                db: ctx.db.clone(),
+                cache: Some(split),
+            };
+            let old = queue.cluster_revision(&ctx.db).await?;
+            let previous = users.find_by_id(77).await?.unwrap();
+            let delayed = roze_cache::model_cache_key("ent_test_users", "name", "fault");
+            let late = cache
+                .get_or_set_model_option(&delayed, None, None, &old, || async {
+                    peer.model()
+                        .transaction(|tx| {
+                            Box::pin(async move {
+                                tx.user()
+                                    .update_many()
+                                    .where_(user::id_eq(77))
+                                    .add_score(1)
+                                    .await?;
+                                tx.user()
+                                    .insert_many(vec![UserModel {
+                                        id: 78,
+                                        name: "added".into(),
+                                        score: Some(4),
+                                    }])
+                                    .await?;
+                                Ok(())
+                            })
+                        })
+                        .await?;
+                    Ok(Some(previous))
+                })
+                .await?;
+            assert_eq!(late.unwrap().score, Some(1));
+            assert!(!queue.pending(&ctx.db).await?);
+            assert_ne!(old, queue.cluster_revision(&ctx.db).await?);
+            for k in [&row, &missing, &delayed] {
+                assert!(cache.get_json::<serde_json::Value>(k).await?.is_some());
+            }
+            assert_eq!(users.find_by_id(77).await?.unwrap().score, Some(2));
+            assert_eq!(users.find_by_id(78).await?.unwrap().score, Some(4));
+            assert_eq!(
+                users.find_by_name("fault".into()).await?.unwrap().score,
+                Some(2)
+            );
+            assert_eq!(
+                peer.model().user().find_by_id(77).await?.unwrap().score,
+                Some(2)
+            );
+            client
+                .transaction(|tx| {
+                    Box::pin(async move {
+                        tx.user()
+                            .update_many()
+                            .where_(user::id_eq(77))
+                            .add_score(1)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .await?;
+            assert_eq!(
+                peer.model().user().find_by_id(77).await?.unwrap().score,
+                Some(3)
+            );
+            peer.cache.as_ref().unwrap().cleanup().await?;
+        }
         "promote" => {
             // Keep the negative entry alive across automatic failure detection.
             // Both old payloads must still exist when the replacement takes over.
@@ -158,8 +241,12 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
 }
 
 pub async fn mixed(url: &str) -> anyhow::Result<()> {
-    const WRITERS: usize = 2;
-    const READERS: usize = 8;
+    let (readers, writers) = if std::env::var_os("ROZECTL_ENT_HEAVY").is_some() {
+        (32usize, 8usize)
+    } else {
+        (8, 2)
+    };
+    let total = (writers * 100) as i32;
     let db = DatabaseConnection::connect(
         url,
         PoolOptions {
@@ -196,11 +283,11 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
         Some(0)
     );
     let completed = Arc::new(AtomicI32::new(0));
-    let barrier = Arc::new(tokio::sync::Barrier::new(READERS + WRITERS));
+    let barrier = Arc::new(tokio::sync::Barrier::new(readers + writers));
     let mut tasks = tokio::task::JoinSet::new();
     let start = Instant::now();
-    for i in 0..READERS + WRITERS {
-        let writer = i < WRITERS;
+    for i in 0..readers + writers {
+        let writer = i < writers;
         let ctx = if writer { ctx.clone() } else { peer.clone() };
         let completed = completed.clone();
         let barrier = barrier.clone();
@@ -250,20 +337,20 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
     reads.sort_unstable();
     writes.sort_unstable();
     let p95 = |v: &[u128]| v[v.len() * 95 / 100];
-    assert_eq!(completed.load(Ordering::SeqCst), 200);
+    assert_eq!(completed.load(Ordering::SeqCst), total);
     assert_eq!(
         peer.model().user().find_by_id(id).await?.unwrap().score,
-        Some(200)
+        Some(total)
     );
     assert_eq!(
         client.user().find_by_id_primary(id).await?.unwrap().score,
-        Some(200)
+        Some(total)
     );
     println!(
         "mixed reads={} writes={} ops_s={:.0} read_p95_us={} tx_p95_us={} stale=0",
         reads.len(),
         writes.len(),
-        4200.0 / elapsed,
+        (reads.len() + writes.len()) as f64 / elapsed,
         p95(&reads),
         p95(&writes)
     );

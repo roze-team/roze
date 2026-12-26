@@ -273,18 +273,29 @@ async fn main() -> anyhow::Result<()> {
         2
     );
     if cache.live.is_some() {
-        // Saturate the single-connection pool after warming the permit. Both
-        // hits, including a negative entry, must finish without acquiring SQL.
+        // A standalone permit survives SQL saturation. A cluster hit must
+        // wait for the authority even when the old primary is reachable.
         cache.revoke_model_cache().await;
         assert!(users.find_by_id(1).await?.is_some());
         let occupied = ctx.db.begin().await?;
-        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        let hits = async {
             assert!(users.find_by_id(1).await?.is_some());
             assert!(users.find_by_name("Alice".into()).await?.is_none());
             Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        occupied.rollback().await?;
+        };
+        tokio::pin!(hits);
+        if cache.is_cluster() {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(60), &mut hits)
+                    .await
+                    .is_err()
+            );
+            occupied.rollback().await?;
+            hits.await?;
+        } else {
+            tokio::time::timeout(std::time::Duration::from_millis(500), hits).await??;
+            occupied.rollback().await?;
+        }
     }
     let before = cache.snapshot().await?;
     assert_eq!(before.len(), 3);
@@ -672,10 +683,15 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
     assert!(!queue.pending(&db).await?);
     println!("SQL permit interlock passed");
     let key = "model:bench:hot";
-    cache
-        .get_or_set_json_option(key, None, None, || async { Ok(Some(17_i64)) })
-        .await?;
     for fast in [false, true] {
+        let rev = if fast && cache.is_cluster() {
+            queue.cluster_revision(&db).await?
+        } else {
+            String::new()
+        };
+        cache
+            .get_or_set_model_option(key, None, None, &rev, || async { Ok(Some(17_i64)) })
+            .await?;
         cache.revoke_model_cache().await;
         let checks = Arc::new(AtomicUsize::new(0));
         let fallback = Arc::new(AtomicUsize::new(0));
@@ -693,7 +709,16 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
                 let mut latencies = Vec::with_capacity(500);
                 for _ in 0..500 {
                     let t = Instant::now();
-                    let ready = if fast {
+                    let mut revision = String::new();
+                    let ready = if fast && cache.is_cluster() {
+                        revision = cache
+                            .model_revision(|| async {
+                                checks.fetch_add(1, Ordering::Relaxed);
+                                q.cluster_revision(&db).await
+                            })
+                            .await?;
+                        true
+                    } else if fast {
                         cache
                             .model_cache_ready(|| async {
                                 checks.fetch_add(1, Ordering::Relaxed);
@@ -706,9 +731,21 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
                     };
                     if ready {
                         let result = cache
-                            .get_or_set_json_option::<i64, _, _>(key, None, None, || async {
-                                anyhow::bail!("unexpected miss")
-                            })
+                            .get_or_set_model_option::<i64, _, _>(
+                                key,
+                                None,
+                                None,
+                                &revision,
+                                || async {
+                                    fallback.fetch_add(1, Ordering::Relaxed);
+                                    db.query_one(Statement::new(
+                                        db.get_database_backend(),
+                                        "SELECT 17",
+                                    ))
+                                    .await?;
+                                    Ok(Some(17))
+                                },
+                            )
                             .await?;
                         assert_eq!(result, Some(17));
                     } else {
@@ -736,7 +773,7 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
             fallback.load(Ordering::Relaxed)
         );
         if fast {
-            assert!(checks.load(Ordering::Relaxed) < 400);
+            assert!(checks.load(Ordering::Relaxed) < if cache.is_cluster() { 4000 } else { 400 });
         }
     }
     cache.del(key).await?;

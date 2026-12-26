@@ -24,6 +24,39 @@ pub struct TestCache {
     pub removed: Mutex<Vec<String>>,
 }
 impl TestCache {
+    pub async fn model_primary<T, F, Fut>(&self, key: &str, read: F) -> anyhow::Result<Option<T>>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<T>>>,
+    {
+        if let Some(c) = &self.live {
+            c.model_primary(key, read).await
+        } else {
+            read().await
+        }
+    }
+    pub fn is_cluster(&self) -> bool {
+        self.live.as_ref().is_some_and(|c| c.is_cluster())
+    }
+    pub async fn model_revision<F, Fut>(&self, read: F) -> anyhow::Result<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<String>>,
+    {
+        self.live.as_ref().unwrap().model_revision(read).await
+    }
+    pub async fn prepare_model_queue<F, Fut>(&self, prepare: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        if let Some(c) = &self.live {
+            c.prepare_model_queue(prepare).await
+        } else {
+            prepare().await
+        }
+    }
     pub fn peer_cache(&self) -> Self {
         Self {
             live: self.peer.clone(),
@@ -250,11 +283,12 @@ impl TestCache {
         }
         Ok(())
     }
-    pub async fn get_or_set_json_option<T, F, Fut>(
+    pub async fn get_or_set_model_option<T, F, Fut>(
         &self,
         key: &str,
         ttl: Option<Duration>,
         negative: Option<Duration>,
+        revision: &str,
         load: F,
     ) -> anyhow::Result<Option<T>>
     where
@@ -266,7 +300,9 @@ impl TestCache {
         assert_eq!(negative, Some(Duration::from_secs(9)));
         if let Some(cache) = &self.live {
             self.keys.lock().unwrap().insert(key.to_owned());
-            return cache.get_or_set_json_option(key, ttl, negative, load).await;
+            return cache
+                .get_or_set_model_option(key, ttl, negative, revision, load)
+                .await;
         }
         if let Some(v) = self.rows.lock().unwrap().get(key) {
             return Ok(serde_json::from_value(v.clone())?);
