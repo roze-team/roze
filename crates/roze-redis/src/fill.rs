@@ -13,7 +13,7 @@ fn hash_input(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-fn reservation(key: &str) -> Vec<u8> {
+pub(super) fn reservation(key: &str) -> Vec<u8> {
     let input = hash_input(key);
     // Empty hash tags and stray closing braces cause Redis to hash the whole
     // key. For those keys use a precomputed printable tag for the same slot.

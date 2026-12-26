@@ -1,5 +1,6 @@
 // Compiled after rozectl generates the model modules in a temporary service.
 mod model;
+mod resilience;
 mod svc;
 use model::*;
 use roze_ent::{ConnectionTrait, DatabaseConnection, FromRow, PoolOptions, Statement};
@@ -36,6 +37,9 @@ impl UserMutationHooks for Hooks {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let url = std::env::var("ENT_TEST_URL").unwrap_or_else(|_| "sqlite::memory:".into());
+    if std::env::var_os("ROZECTL_ENT_MIXED_BENCH").is_some() {
+        return resilience::mixed(&url).await;
+    }
     let db = DatabaseConnection::connect(
         &url,
         PoolOptions {
@@ -105,6 +109,9 @@ async fn main() -> anyhow::Result<()> {
         db,
         cache: Some(svc::TestCache::connect().await?),
     };
+    if let Ok(mode) = std::env::var("ROZECTL_ENT_FAULT") {
+        return resilience::fault(&ctx, &mode).await;
+    }
     let cache = ctx.cache.as_ref().unwrap();
     let hooks = Hooks(AtomicUsize::new(0));
     let client = ctx.model().use_user_mutation_hooks(&hooks);
@@ -610,8 +617,9 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
     // A late grant cannot pass an uncommitted writer, even when the
     // transaction has already removed its transient gate row.
     let tx = db.begin().await?;
-    queue.fence_commit(&tx).await?;
-    cache.revoke_model_cache().await;
+    queue
+        .enqueue_for_commit(&tx, ["bench:gate"].into_iter(), cache.revoke_model_cache())
+        .await?;
     let guard = queue.read_guard(&db);
     tokio::pin!(guard);
     assert!(
@@ -637,7 +645,7 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
     }
     tx.rollback().await?;
     println!("SQL permit interlock passed");
-    let key = "bench:hot";
+    let key = "model:bench:hot";
     cache
         .get_or_set_json_option(key, None, None, || async { Ok(Some(17_i64)) })
         .await?;

@@ -45,9 +45,9 @@ where
     if plan.is_empty() {
         return Ok(());
     }
-    let mut backoff = [25, 100].into_iter();
+    let mut backoff = [5, 15].into_iter();
     loop {
-        let error = match tokio::time::timeout(Duration::from_secs(2), run()).await {
+        let error = match tokio::time::timeout(Duration::from_millis(100), run()).await {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(err)) => err,
             Err(timeout) => timeout.into(),

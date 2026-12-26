@@ -24,6 +24,12 @@ pub struct TestCache {
     pub removed: Mutex<Vec<String>>,
 }
 impl TestCache {
+    pub fn peer_cache(&self) -> Self {
+        Self {
+            live: self.peer.clone(),
+            ..Self::default()
+        }
+    }
     pub async fn model_cache_ready<F, Fut, G>(&self, check: F) -> anyhow::Result<bool>
     where
         F: FnOnce() -> Fut,

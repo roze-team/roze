@@ -664,6 +664,7 @@ mod tests {
         fs::create_dir_all(out.join("src/svc"))?;
         fs::copy(fixture.join("svc.rs"), out.join("src/svc/mod.rs"))?;
         fs::copy(fixture.join("fixture.rs"), out.join("src/main.rs"))?;
+        fs::copy(fixture.join("resilience.rs"), out.join("src/resilience.rs"))?;
         fs::write(
             out.join("Cargo.toml"),
             format!(

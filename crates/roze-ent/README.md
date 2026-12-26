@@ -130,7 +130,7 @@ for db in database_runtime.primaries() {
 
 The business transaction appends an immutable deletion plan before commit.
 Rollback discards both. After commit the client tries deletion and acknowledgement
-up to three times with a two-second timeout per attempt. An error downcastable to
+up to three times with a 100 ms timeout per attempt and 5 ms then 15 ms backoff. An error downcastable to
 `roze_cache::PostCommitInvalidationError` means SQL already committed. Never
 repeat the mutation. Recovery runs immediately at startup. Idle polls back off from 250 ms
 to two seconds. Each worker reads up to 32 due IDs and claims up to four
@@ -147,23 +147,26 @@ Keep the old workers and database table until plans are acknowledged on rollback
 
 ### Model read permits
 
-A warm hit needs a Redis permit GET and a payload GET. The one-second permit
-is shared by clients of one primary and cache namespace. Use a distinct
-namespace per independent database. A refresh reserves a nonce, verifies the
-outbox under a SQL gate and promotes that nonce without extending its expiry.
-A missing permit, refresh contention or a pending event can send a read to
-the primary. Contending readers wait briefly and recheck Redis. No local
-cached success survives a writer's revocation.
+A warm hit uses two Redis scripts. Each checks the executing primary's
+replication ID via INFO replication. Allow INFO, EVAL, GET, SET, DEL and
+PTTL. Missing identity or Redis errors bypass the model cache. A promoted
+replica cannot reuse its predecessor's permits or publish its pending fills.
+Positive and negative payloads retain their wire format. Their same-slot
+reservation key records the publishing primary until expiry. Untagged or
+mismatched entries count as cold misses.
 
-After enqueue, the generated writer takes the same gate and revokes the permit
-**before** committing. The gate serializes this short commit phase per scope.
-If Redis cannot confirm deletion the writer holds the gate for a full permit
-lifetime before committing. This trades write latency during outages for safe
-reads. Direct users of CacheOutbox must follow the same fence and revoke
-sequence. The protocol assumes Redis primary reads, working key expiration
-and no rollback of acknowledged writes. After a cache restore or failover
-that can lose writes, bypass cache and rotate the epoch before resuming.
-Permit operations require PTTL in addition to the existing Redis ACLs.
+Use a distinct namespace per independent database. One reader reserves a
+200 ms permit, checks the outbox under the SQL gate and promotes the nonce
+without extending its TTL. Peers retry after 1 and 2 ms before falling back
+to SQL. A pending plan blocks refresh for at most 10 ms per check.
+
+Before commit the generated writer takes the same SQL gate and converts
+it to an outbox event while revoking the permit in parallel. Permit I/O
+has a 50 ms timeout. If deletion is unconfirmed the writer waits out the
+200 ms lifetime under the gate. Direct outbox users must also revoke under
+the gate before committing. This requires working expiration and a single
+serving primary per slot. For split brain, same-ID restores or external
+writes bypass the cache and rotate the epoch before resuming.
 
 Set `ROZECTL_ENT_BENCH=1` on a live generated-service test with a dedicated
 database and Redis. The benchmark compares 4,000 hot reads at concurrency
@@ -171,6 +174,17 @@ eight with and without per-read SQL checks, reports throughput, P95,
 renewal checks and fallback queries, then drains 256 plans with two consumers.
 A check counts a guard acquisition, which can issue multiple SQL statements.
 The benchmark also exercises the gate in both directions.
+
+On isolated test instances set `ROZECTL_ENT_MIXED_BENCH=1` for eight readers
+and two writers (4,000 reads and 200 transactions). The fixture checks
+each read against writes acknowledged before that read began.
+
+For fault injection use a fresh `ROZECTL_CHILD_NAMESPACE={test}:run-id`.
+With `ROZECTL_ENT_FAULT=pause`, wait for `READY pause`, issue
+`CLIENT PAUSE 3500 ALL` on the serving node and enter `pause` on stdin.
+After the pause expires enter `resume`. With `ROZECTL_ENT_FAULT=promote`,
+wait for `READY promote`, trigger failover for slot 6918, restore the old
+node as a replica and enter `promote` once the new primary is serving.
 
 ### Mixed versions
 

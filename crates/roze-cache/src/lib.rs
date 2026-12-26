@@ -341,9 +341,17 @@ impl RedisCache {
         // Never expose a reservation in a key read by legacy clients.
         // Only a reservation owner can populate the cache. Other processes poll
         // briefly, then load without publishing if the leader stalled.
+        let model = key.starts_with("model:");
         if self.is_dirty(key) {
             let plan = InvalidationPlan::new().key(key.to_owned());
-            if self.invalidate(&plan).await.is_err() {
+            if model {
+                if !matches!(
+                    tokio::time::timeout(permit::IO, self.invalidate(&plan)).await,
+                    Ok(Ok(_))
+                ) {
+                    return loader().await;
+                }
+            } else if self.invalidate(&plan).await.is_err() {
                 return loader().await;
             }
         }
@@ -351,6 +359,25 @@ impl RedisCache {
         let mut delay = 5;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
+            if model {
+                use roze_redis::ModelLookup;
+                match tokio::time::timeout(
+                    permit::IO,
+                    self.client.lookup_model::<CachedEnvelope<T>>(key, &token),
+                )
+                .await
+                {
+                    Ok(Ok(ModelLookup::Hit(CachedEnvelope::Value(v)))) => return Ok(Some(v)),
+                    Ok(Ok(ModelLookup::Hit(CachedEnvelope::Missing))) => return Ok(None),
+                    Ok(Ok(ModelLookup::Owner)) => break,
+                    Ok(Ok(ModelLookup::Busy)) if delay <= 10 => {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        delay *= 2;
+                        continue;
+                    }
+                    _ => return loader().await,
+                }
+            }
             let legacy = match self.client.get_json::<CachedEnvelope<T>>(key).await? {
                 Some(CachedEnvelope::Value(value)) => return Ok(Some(value)),
                 Some(CachedEnvelope::Missing) => return Ok(None),
@@ -390,15 +417,33 @@ impl RedisCache {
                     (CachedEnvelope::Missing, default_negative_ttl(ttl))
                 }
             };
-            self.client
-                .publish_fill(key, &token, &envelope, expiry)
-                .await?;
+            if model {
+                // A cache failure must not discard or repeat a successful SQL load.
+                let _ = tokio::time::timeout(
+                    permit::IO,
+                    self.client
+                        .finish_model(key, &token, Some((&envelope, expiry))),
+                )
+                .await;
+            } else {
+                self.client
+                    .publish_fill(key, &token, &envelope, expiry)
+                    .await?;
+            }
             Ok(loaded)
         }
         .await;
         if result.is_err() {
             // Ownership is checked in Redis. Expiry also covers cancellation.
-            let _ = self.client.release_fill(key, &token).await;
+            if model {
+                let _ = tokio::time::timeout(
+                    permit::IO,
+                    self.client.finish_model::<()>(key, &token, None),
+                )
+                .await;
+            } else {
+                let _ = self.client.release_fill(key, &token).await;
+            }
         }
         result
     }
@@ -492,11 +537,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_payload_outage_preserves_primary_result_and_error() {
+        let cache = test_cache("redis://127.0.0.1:0/");
+        let read = cache
+            .get_or_set_json_option("model:v1:a", None, None, || async { Ok(Some(42)) })
+            .await
+            .unwrap();
+        assert_eq!(read, Some(42));
+        let failure = cache
+            .get_or_set_json_option::<i32, _, _>("model:v1:a", None, None, || async {
+                anyhow::bail!("SQL failed")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failure.to_string(), "SQL failed");
+    }
+
+    #[tokio::test]
     async fn failed_revocation_waits_out_the_read_permit() {
         let cache = test_cache("redis://127.0.0.1:0/");
         let start = tokio::time::Instant::now();
         cache.revoke_model_cache().await;
-        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(start.elapsed() >= permit::TTL);
         assert!(!cache
             .model_cache_ready(|| async { Ok(Some(())) })
             .await

@@ -36,9 +36,7 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
             for key in pending.into_inner().unwrap_or_else(|e|e.into_inner()) {plan=plan.key(key)}
             let delivery=match outbox {
                 Some((cache,queue)) if !plan.is_empty()=>{
-                    let receipt=queue.enqueue(&tx,plan.keys()).await?;
-                    queue.fence_commit(&tx).await?;
-                    cache.revoke_model_cache().await;
+                    let receipt=queue.enqueue_for_commit(&tx,plan.keys(),cache.revoke_model_cache()).await?;
                     Some((cache,queue,receipt))
                 }
                 _=>None,

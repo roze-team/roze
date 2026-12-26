@@ -81,12 +81,13 @@ impl CacheOutbox {
     /// A transient unique row serializes grant refresh with the final
     /// commit phase. It never becomes visible outside this transaction.
     async fn gate(&self, tx: &DatabaseTransaction) -> Result<()> {
-        tx.execute(self.query(
-            tx,
-            "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]')",
-            vec![],
-        ))
-        .await?;
+        // Plain INSERT takes shared duplicate-key locks in InnoDB. Two
+        // waiters can deadlock upgrading those locks after the owner exits.
+        let sql=match tx.get_database_backend(){
+            DbBackend::MySql=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]') ON DUPLICATE KEY UPDATE payload='[]'",
+            _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]')",
+        };
+        tx.execute(self.query(tx, sql, vec![])).await?;
         Ok(())
     }
 
@@ -118,6 +119,30 @@ impl CacheOutbox {
         ))
         .await?;
         Ok(())
+    }
+
+    /// Turn the locked gate into the durable event in one UPDATE. The old
+    /// primary key remains locked until commit, including during revocation.
+    pub async fn enqueue_for_commit<'a>(
+        &self,
+        tx: &DatabaseTransaction,
+        keys: impl Iterator<Item = &'a str> + Send,
+        revoke: impl Future<Output = ()> + Send,
+    ) -> Result<CacheReceipt> {
+        let id = Uuid::now_v7().to_string();
+        let payload = serde_json::to_string(&keys.collect::<Vec<_>>())?;
+        self.gate(tx).await?;
+        let sql = "UPDATE roze_cache_outbox SET event_id=?,payload=?,available_at=? WHERE cache_scope=? AND event_id='gate'";
+        let args = vec![
+            id.clone().into(),
+            payload.into(),
+            delivery::now_ms().into(),
+            self.scope.clone().into(),
+        ];
+        let stmt = delivery::stmt(tx, sql, args);
+        let (changed, ()) = tokio::join!(tx.execute(stmt), revoke);
+        anyhow::ensure!(changed? == 1, "missing cache commit gate");
+        Ok(CacheReceipt(id))
     }
 
     pub async fn enqueue<'a>(
@@ -161,6 +186,43 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use crate::PoolOptions;
+
+    #[tokio::test]
+    async fn commit_gate_becomes_exactly_one_recoverable_event() -> Result<()> {
+        let db = DatabaseConnection::connect(
+            "sqlite::memory:",
+            PoolOptions {
+                max: 1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let q = CacheOutbox::new("test:");
+        q.prepare(&db).await?;
+        for commit in [false, true] {
+            let tx = db.begin().await?;
+            let mut revoked = false;
+            q.enqueue_for_commit(&tx, ["one", "two"].into_iter(), async { revoked = true })
+                .await?;
+            assert!(revoked);
+            if commit {
+                tx.commit().await?
+            } else {
+                tx.rollback().await?
+            }
+            assert_eq!(q.pending(&db).await?, commit);
+        }
+        assert_eq!(
+            q.replay(&db, |keys| async move {
+                assert_eq!(keys, ["one", "two"]);
+                Ok(())
+            })
+            .await?,
+            1
+        );
+        assert!(!q.pending(&db).await?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rollback_replay_and_late_acknowledgement() -> Result<()> {

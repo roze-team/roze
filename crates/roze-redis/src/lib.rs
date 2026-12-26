@@ -169,8 +169,10 @@ pub struct NamespacedRedisClient {
 }
 
 mod bloom;
+mod epoch;
 mod fill;
 pub use bloom::BloomFilter;
+pub use epoch::{ModelLookup, Permit};
 
 impl NamespacedRedisClient {
     async fn query<T: redis::FromRedisValue>(&self, cmd: &redis::Cmd) -> redis::RedisResult<T> {
