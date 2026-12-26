@@ -23,6 +23,7 @@ pub struct RedisCache {
     client: NamespacedRedisClient,
     config: CacheConfig,
     flights: SingleFlightGroup,
+    lease: std::sync::Arc<permit::RevisionLease>,
     revisions: std::sync::Arc<permit::ReadBatch<String>>,
     primary_reads: std::sync::Arc<permit::PrimaryReads>,
     prepared: std::sync::Arc<tokio::sync::OnceCell<()>>,
@@ -173,6 +174,7 @@ impl RedisCache {
             config: config.clone(),
             flights: SingleFlightGroup::new(),
             pending: Default::default(),
+            lease: Default::default(),
             revisions: Default::default(),
             primary_reads: Default::default(),
             prepared: Default::default(),
@@ -538,9 +540,25 @@ mod tests {
             config,
             flights: SingleFlightGroup::new(),
             pending: Default::default(),
+            lease: Default::default(),
             revisions: Default::default(),
             primary_reads: Default::default(),
             prepared: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_or_denied_grant_requires_fresh_sql() {
+        let cache = test_cache("redis://127.0.0.1:0/");
+        for version in ["one", "two", "three"] {
+            let actual = cache
+                .leased_model_revision(
+                    || async { Ok(version.into()) },
+                    |_| async { Ok(Some(std::time::Instant::now())) },
+                )
+                .await
+                .unwrap();
+            assert_eq!(actual, version);
         }
     }
 

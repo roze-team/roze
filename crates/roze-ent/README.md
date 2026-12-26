@@ -130,8 +130,10 @@ for db in database_runtime.primaries() {
 
 The business transaction appends an immutable deletion plan before commit.
 Rollback discards both. After commit the client tries deletion and acknowledgement
-up to three times with 5 ms then 15 ms backoff. The Redis budgets are
-100/200/400 ms. SQL acknowledgement gets 200/400/800 ms. A successful
+up to three times with 5 ms then 15 ms backoff. Redis and SQL acknowledgement each get
+600/600/900 ms per attempt. Cluster deletes run up to eight same-slot
+pairs concurrently. A Redis health check warms the shared connection
+and retries transient connection failures with bounded PING attempts. A successful
 deletion is remembered for the remaining attempts. An error downcastable to
 `roze_cache::PostCommitInvalidationError` means SQL already committed. Never
 repeat the mutation. Recovery runs immediately at startup. Idle polls back off from 250 ms
@@ -195,9 +197,18 @@ operation is still in flight. Errors are never memoized and cancellation
 allows another waiting caller to run its own lookup. Different keys can
 share only the revision check under the same admission rule.
 
-There is no local TTL for revisions. A lone reader needs a primary query
-on every hit. This preserves the SQL fence during a Redis partition.
-If the authority is unavailable the read must wait or fail. Keep one
+After an initial SELECT, the next reader can conditionally mark the
+same revision row on the SQL primary. A successful grant allows sequential
+and different-key hits for 12 ms measured from before the request. A slow
+or rejected grant cannot extend this window. A changed version suppresses
+new grants for 40 ms, leaving batched SELECTs on the write-heavy path.
+A writer with a marked row holds its exclusive lock for one full window
+before commit. The marker survives disconnection and rollback. Only the
+first writer after a grant pays this wait, even if readers have exited.
+After expiry, loss of SQL authority blocks reuse. This assumes monotonic
+clocks that advance during execution. Restart readers after VM suspension
+or snapshot restore. Drain all older writers before enabling leases and
+stop lease readers before downgrading writers. Keep one
 authoritative SQL primary and one Redis topology per namespace and give
 each shard an independent cache instance. Keep reserved `!` rows on all
 backends. Drain older writers and rotate the epoch as described below
@@ -214,7 +225,9 @@ On isolated test instances set `ROZECTL_ENT_MIXED_BENCH=1` for eight readers
 and two writers (4,000 reads and 200 transactions). The fixture checks
 each read against writes acknowledged before that read began.
 Add `ROZECTL_ENT_HEAVY=1` for 32 readers and eight writers (16,000 reads
-and 800 transactions). The fixture counts revision probes and read-through
+and 800 transactions). Set `ROZECTL_ENT_KEYS=16` to rotate across 16 keys
+(default 1, maximum 256) with per-key floors and final primary checks.
+The fixture counts revision probes and read-through
 loader invocations during the measured interval. These count callbacks,
 excluding warmup, final assertions and writer SQL. Use `ROZECTL_ENT_FAULT=split` with a cluster and
 `ROZECTL_SPLIT_SEEDS` pointing at another independent writable test

@@ -121,6 +121,24 @@ impl<T: Clone> ReadBatch<T> {
     }
 }
 
+use std::time::Instant;
+
+#[derive(Debug, Default)]
+pub(crate) struct RevisionLease(Mutex<Option<Observation>>);
+#[derive(Debug)]
+struct Observation {
+    version: String,
+    until: Option<Instant>,
+    retry: Instant,
+}
+impl RevisionLease {
+    fn current(&self) -> Option<String> {
+        let state = self.0.lock().unwrap();
+        let obs = state.as_ref()?;
+        (Instant::now() < obs.until?).then(|| obs.version.clone())
+    }
+}
+
 #[derive(Clone)]
 struct ClusterResult<T>(Option<T>);
 
@@ -164,6 +182,65 @@ impl RedisCache {
         Fut: Future<Output = anyhow::Result<()>>,
     {
         self.prepared.get_or_try_init(prepare).await.map(|_| ())
+    }
+
+    /// A successful conditional grant also validates the predicted version.
+    /// Never extend its deadline on receipt. Use batched SELECTs during churn.
+    pub async fn leased_model_revision<F, Fut, G, Grant>(
+        &self,
+        read: F,
+        grant: G,
+    ) -> anyhow::Result<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<String>>,
+        G: FnOnce(String) -> Grant,
+        Grant: Future<Output = anyhow::Result<Option<Instant>>>,
+    {
+        if let Some(hit) = self.lease.current() {
+            return Ok(hit);
+        }
+        self.revisions
+            .sample(|| async {
+                if let Some(hit) = self.lease.current() {
+                    return Ok(hit);
+                }
+                let candidate = self
+                    .lease
+                    .0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|obs| Instant::now() >= obs.retry)
+                    .map(|obs| obs.version.clone());
+                if let Some(version) = candidate {
+                    if let Some(until) = grant(version.clone()).await? {
+                        if Instant::now() < until {
+                            *self.lease.0.lock().unwrap() = Some(Observation {
+                                version: version.clone(),
+                                until: Some(until),
+                                retry: until,
+                            });
+                            return Ok(version);
+                        }
+                    }
+                }
+                let version = read().await?;
+                let mut state = self.lease.0.lock().unwrap();
+                let now = Instant::now();
+                let retry = match state.as_ref() {
+                    Some(obs) if obs.version != version => now + Duration::from_millis(40),
+                    Some(obs) => obs.retry,
+                    None => now,
+                };
+                *state = Some(Observation {
+                    version: version.clone(),
+                    until: None,
+                    retry,
+                });
+                Ok(version)
+            })
+            .await
     }
 
     pub async fn model_revision<F, Fut>(&self, read: F) -> anyhow::Result<String>

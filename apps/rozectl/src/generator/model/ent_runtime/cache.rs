@@ -72,7 +72,9 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                         let key=roze_cache::model_read_key(&self.cache_key({field:?},&value));
                         if cache.is_cluster(){{
                             return cache.cluster_model_read(&key,||async{{
-                                let revision=cache.model_revision(||async{{roze_ent::CacheOutbox::new(&cache.key("")).cluster_revision(ctx.write_db()?).await}}).await?;
+                                let queue=roze_ent::CacheOutbox::new(&cache.key(""));
+                                let db=ctx.write_db()?;
+                                let revision=cache.leased_model_revision(||queue.cluster_revision(db),|version|{{let queue=&queue;async move{{queue.grant_cluster_revision(db,&version).await}}}}).await?;
                                 cache.get_or_set_model_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),&revision,||self.{method}_primary(value)).await
                             }}).await;
                         }}

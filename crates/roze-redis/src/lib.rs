@@ -79,6 +79,41 @@ pub struct RedisNamespace {
     namespace: String,
 }
 
+// Retry only a read-only probe, never a command with an unknown outcome.
+async fn retry_ping<F, Fut>(mut probe: F) -> anyhow::Result<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = redis::RedisResult<String>>,
+{
+    for ms in [500, 1000, 2000] {
+        match tokio::time::timeout(Duration::from_millis(ms), probe()).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(e)) if !e.is_io_error() || ms == 2000 => return Err(e.into()),
+            Err(e) if ms == 2000 => return Err(e.into()),
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    unreachable!()
+}
+
+#[tokio::test]
+async fn transient_connection_timeout_recovers() {
+    let mut n = 0;
+    let pong = retry_ping(|| {
+        n += 1;
+        let first = n == 1;
+        async move {
+            if first {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            Ok("PONG".into())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((n, pong), (2, "PONG".into()));
+}
+
 impl RedisClient {
     pub fn open(url: impl AsRef<str>) -> anyhow::Result<Self> {
         Ok(Self {
@@ -128,7 +163,7 @@ impl RedisClient {
                     RedisBackend::Standalone(client) => Shared::Standalone(
                         redis::aio::ConnectionManager::new_with_config(
                             (**client).clone(),
-                            redis::aio::ConnectionManagerConfig::new().set_number_of_retries(0),
+                            redis::aio::ConnectionManagerConfig::new().set_number_of_retries(2),
                         )
                         .await?,
                     ),
@@ -155,8 +190,14 @@ impl RedisClient {
     }
 
     pub async fn health_check(&self) -> anyhow::Result<()> {
-        let mut connection = self.connection().await?;
-        let response: String = redis::cmd("PING").query_async(&mut connection).await?;
+        // Warm the multiplexed connection outside the short cache read budget.
+        let response: String = retry_ping(|| async {
+            match self.shared().await? {
+                Shared::Standalone(mut conn) => redis::cmd("PING").query_async(&mut conn).await,
+                Shared::Cluster(mut conn) => redis::cmd("PING").query_async(&mut conn).await,
+            }
+        })
+        .await?;
         anyhow::ensure!(response == "PONG", "unexpected Redis PING response");
         Ok(())
     }

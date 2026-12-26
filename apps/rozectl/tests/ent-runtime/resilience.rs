@@ -93,6 +93,7 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
             tokio::select! { biased; result=&mut held=>{result?;anyhow::bail!("early release")}, _=ready=>{} }
             let late = cache
                 .get_or_set_model_option(&delayed, None, None, &old, || async {
+                    let deadline = queue.grant_cluster_revision(&ctx.db, &old).await?;
                     peer.model()
                         .transaction(|tx| {
                             Box::pin(async move {
@@ -112,6 +113,9 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
                             })
                         })
                         .await?;
+                    if let Some(until) = deadline {
+                        assert!(Instant::now() >= until);
+                    }
                     Ok(Some(previous))
                 })
                 .await?;
@@ -271,6 +275,10 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
     } else {
         (8, 2)
     };
+    let keys = std::env::var("ROZECTL_ENT_KEYS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    anyhow::ensure!((1..=256).contains(&keys));
     let total = (writers * 100) as i32;
     let db = DatabaseConnection::connect(
         url,
@@ -295,20 +303,25 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
     let client = ctx.model();
     let live = ctx.cache.as_ref().unwrap().live.as_ref().unwrap();
     let _worker = ModelClient::start_cache_recovery(&ctx.db, live).await?;
+    let ids = (id..id + keys as i64).collect::<Vec<_>>();
     client
         .user()
-        .insert_many(vec![UserModel {
-            id,
-            name: format!("bench-{id}"),
-            score: Some(0),
-        }])
+        .insert_many(
+            ids.iter()
+                .map(|&id| UserModel {
+                    id,
+                    name: format!("bench-{id}"),
+                    score: Some(0),
+                })
+                .collect(),
+        )
         .await?;
     assert_eq!(
         peer.model().user().find_by_id(id).await?.unwrap().score,
         Some(0)
     );
     let before = svc::read_counts();
-    let completed = Arc::new(AtomicI32::new(0));
+    let completed = Arc::new((0..keys).map(|_| AtomicI32::new(0)).collect::<Vec<_>>());
     let barrier = Arc::new(tokio::sync::Barrier::new(readers + writers));
     let mut tasks = tokio::task::JoinSet::new();
     let start = Instant::now();
@@ -321,7 +334,10 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
             let mut times = Vec::new();
             let client = ctx.model();
             barrier.wait().await;
-            for _ in 0..if writer { 100 } else { 500 } {
+            for j in 0..if writer { 100 } else { 500 } {
+                let idx = (i + j) % keys;
+                let id = id + idx as i64;
+                let completed = &completed[idx];
                 let t = Instant::now();
                 if writer {
                     client
@@ -369,15 +385,21 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
     reads.sort_unstable();
     writes.sort_unstable();
     let p95 = |v: &[u128]| v[v.len() * 95 / 100];
-    assert_eq!(completed.load(Ordering::SeqCst), total);
-    assert_eq!(
-        peer.model().user().find_by_id(id).await?.unwrap().score,
-        Some(total)
-    );
-    assert_eq!(
-        client.user().find_by_id_primary(id).await?.unwrap().score,
-        Some(total)
-    );
+    let mut sum = 0;
+    for (&id, n) in ids.iter().zip(completed.iter()) {
+        let count = n.load(Ordering::SeqCst);
+        sum += count;
+        assert_eq!(
+            peer.model().user().find_by_id(id).await?.unwrap().score,
+            Some(count)
+        );
+        assert_eq!(
+            client.user().find_by_id_primary(id).await?.unwrap().score,
+            Some(count)
+        );
+    }
+    assert_eq!(sum, total);
+    println!("keys={keys}");
     println!(
         "mixed reads={} writes={} ops_s={:.0} read_p95_us={} tx_p95_us={} stale=0",
         reads.len(),
@@ -386,7 +408,7 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
         p95(&reads),
         p95(&writes)
     );
-    client.user().delete_many_by_ids(vec![id]).await?;
+    client.user().delete_many_by_ids(ids).await?;
     peer.cache.as_ref().unwrap().cleanup().await?;
     Ok(())
 }

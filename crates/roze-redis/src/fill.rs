@@ -129,16 +129,29 @@ impl NamespacedRedisClient {
                     }
                     pipe.query_async::<()>(&mut conn).await?;
                 }
-                super::Shared::Cluster(mut conn) => {
+                super::Shared::Cluster(conn) => {
+                    // Keep each payload/reservation pair in one slot. Bound
+                    // fanout and cancel remaining work on caller timeout.
+                    let mut work = tokio::task::JoinSet::new();
                     let mut error = None;
                     for key in chunk {
+                        if work.len() >= 8 {
+                            if let Some(Err(e)) = work.join_next().await.transpose()? {
+                                error = Some(e);
+                            }
+                        }
+                        let mut conn = conn.clone();
                         let key = self.key(key);
-                        if let Err(e) = redis::cmd("DEL")
-                            .arg(&key)
-                            .arg(reservation(&key))
-                            .query_async::<()>(&mut conn)
-                            .await
-                        {
+                        work.spawn(async move {
+                            redis::cmd("DEL")
+                                .arg(&key)
+                                .arg(reservation(&key))
+                                .query_async::<()>(&mut conn)
+                                .await
+                        });
+                    }
+                    while let Some(result) = work.join_next().await {
+                        if let Err(e) = result? {
                             error = Some(e);
                         }
                     }

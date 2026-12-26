@@ -66,18 +66,30 @@ impl TestCache {
     pub fn is_cluster(&self) -> bool {
         self.live.as_ref().is_some_and(|c| c.is_cluster())
     }
-    pub async fn model_revision<F, Fut>(&self, read: F) -> anyhow::Result<String>
+    pub async fn leased_model_revision<F, Fut, G, Grant>(
+        &self,
+        read: F,
+        grant: G,
+    ) -> anyhow::Result<String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<String>>,
+        G: FnOnce(String) -> Grant,
+        Grant: Future<Output = anyhow::Result<Option<std::time::Instant>>>,
     {
         self.live
             .as_ref()
             .unwrap()
-            .model_revision(|| {
-                REVISIONS.fetch_add(1, CountOrdering::Relaxed);
-                read()
-            })
+            .leased_model_revision(
+                || {
+                    REVISIONS.fetch_add(1, CountOrdering::Relaxed);
+                    read()
+                },
+                |v| {
+                    REVISIONS.fetch_add(1, CountOrdering::Relaxed);
+                    grant(v)
+                },
+            )
             .await
     }
     pub async fn prepare_model_queue<F, Fut>(&self, prepare: F) -> anyhow::Result<()>

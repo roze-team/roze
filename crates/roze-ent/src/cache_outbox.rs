@@ -15,6 +15,10 @@ pub struct CacheOutbox {
 
 pub struct CacheReceipt(String);
 
+// Start the reader's clock BEFORE acquiring the marker. Writers start their
+// drain AFTER acquiring the same row. Neither host needs the other's clock.
+const REVISION_WINDOW: Duration = Duration::from_millis(12);
+
 impl CacheOutbox {
     /// Pass the physical namespace prefix (including its separator).
     pub fn new(prefix: &str) -> Self {
@@ -128,6 +132,49 @@ impl CacheOutbox {
             .try_get("payload")?)
     }
 
+    /// The reserved revision row is never a delivery candidate. A fresh nonce
+    /// makes a successful grant observable even with MySQL changed-row counts.
+    pub async fn grant_cluster_revision(
+        &self,
+        db: &DatabaseConnection,
+        version: &str,
+    ) -> Result<Option<std::time::Instant>> {
+        let (scope, key) = self.revision_key();
+        let sql="UPDATE roze_cache_outbox SET lease_token=? WHERE cache_scope=? AND event_id=? AND payload=?";
+        let until = std::time::Instant::now() + REVISION_WINDOW;
+        let changed = db
+            .execute(delivery::stmt(
+                db,
+                sql,
+                vec![
+                    Uuid::now_v7().to_string().into(),
+                    scope.into(),
+                    key.into(),
+                    version.to_owned().into(),
+                ],
+            ))
+            .await?;
+        Ok((changed == 1 && std::time::Instant::now() < until).then_some(until))
+    }
+
+    // Called only with the revision upsert's exclusive lock held. Clearing
+    // rolls back with the mutation, including on cancellation or process exit.
+    async fn drain_readers(&self, tx: &DatabaseTransaction) -> Result<()> {
+        let until = std::time::Instant::now() + REVISION_WINDOW;
+        let (scope, key) = self.revision_key();
+        let sql="UPDATE roze_cache_outbox SET lease_token='' WHERE cache_scope=? AND event_id=? AND lease_token<>''";
+        if tx
+            .execute(delivery::stmt(tx, sql, vec![scope.into(), key.into()]))
+            .await?
+            != 0
+        {
+            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                tokio::time::sleep(left).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Autocommit repositories have already written SQL. Rotate before
     /// acknowledging the call. Use ModelClient transactions for crash safety.
     pub async fn advance_cluster_revision(&self, db: &DatabaseConnection) -> Result<()> {
@@ -138,7 +185,10 @@ impl CacheOutbox {
             DbBackend::MySql=>{ params.push(id.into()); "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON DUPLICATE KEY UPDATE payload=?" },
             _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,?) ON CONFLICT(cache_scope,event_id) DO UPDATE SET payload=excluded.payload"
         };
-        db.execute(delivery::stmt(db, sql, params)).await?;
+        let tx = db.begin().await?;
+        tx.execute(delivery::stmt(&tx, sql, params)).await?;
+        self.drain_readers(&tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -170,6 +220,7 @@ impl CacheOutbox {
             params.push(id.clone().into());
         }
         tx.execute(delivery::stmt(tx, &sql, params)).await?;
+        self.drain_readers(tx).await?;
         Ok(CacheReceipt(id))
     }
 
@@ -311,8 +362,11 @@ mod tests {
         .await?;
         let q = CacheOutbox::new("cluster:");
         let initial = q.cluster_revision(&db).await?;
+        assert!(q.grant_cluster_revision(&db, "wrong").await?.is_none());
+        let deadline = q.grant_cluster_revision(&db, &initial).await?.unwrap();
         let tx = db.begin().await?;
         q.enqueue_cluster(&tx, ["a"].into_iter()).await?;
+        assert!(std::time::Instant::now() >= deadline);
         tx.rollback().await?;
         assert_eq!(initial, q.cluster_revision(&db).await?);
         for _ in 0..2 {

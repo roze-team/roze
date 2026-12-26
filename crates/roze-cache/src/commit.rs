@@ -80,13 +80,14 @@ where
     }
     let mut deleted = false;
     let mut delays = [5, 15].into_iter();
-    for ms in [100, 200, 400] {
+    // Give queued operations time to complete before sending duplicates.
+    for ms in [600, 600, 900] {
         let result = async {
             if !deleted {
                 tokio::time::timeout(Duration::from_millis(ms), delete()).await??;
                 deleted = true;
             }
-            tokio::time::timeout(Duration::from_millis(ms * 2), ack()).await??;
+            tokio::time::timeout(Duration::from_millis(ms), ack()).await??;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -118,7 +119,7 @@ mod tests {
             || {
                 calls += 1;
                 async {
-                    tokio::time::sleep(Duration::from_millis(145)).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
                     Ok(1)
                 }
             },
@@ -129,7 +130,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((calls, acks), (2, 1));
+        assert_eq!((calls, acks), (1, 1));
     }
 
     #[tokio::test]
@@ -147,7 +148,7 @@ mod tests {
                 let n = acks;
                 async move {
                     if n == 1 {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        tokio::time::sleep(Duration::from_millis(750)).await;
                     }
                     Ok(())
                 }

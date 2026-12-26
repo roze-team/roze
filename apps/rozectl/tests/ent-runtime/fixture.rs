@@ -273,10 +273,28 @@ async fn main() -> anyhow::Result<()> {
         2
     );
     if cache.live.is_some() {
-        // A standalone permit survives SQL saturation. A cluster hit must
+        // A standalone permit survives SQL saturation. An expired cluster lease must
         // wait for the authority even when the old primary is reachable.
         cache.revoke_model_cache().await;
         assert!(users.find_by_id(1).await?.is_some());
+        if cache.is_cluster() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let mut saved = 0;
+            let before = svc::read_counts().0;
+            for _ in 0..64 {
+                let probes = svc::read_counts().0;
+                assert!(users.find_by_id(1).await?.is_some());
+                if probes == svc::read_counts().0 {
+                    saved += 1;
+                }
+            }
+            println!(
+                "sequential reads=64 probes={} saved={saved}",
+                svc::read_counts().0 - before
+            );
+            assert!(saved > 0);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let occupied = ctx.db.begin().await?;
         let hits = async {
             assert!(users.find_by_id(1).await?.is_some());
@@ -713,10 +731,17 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
                         let mut revision = String::new();
                         let ready = if fast && cache.is_cluster() {
                             revision = cache
-                                .model_revision(|| async {
-                                    checks.fetch_add(1, Ordering::Relaxed);
-                                    q.cluster_revision(&db).await
-                                })
+                                .leased_model_revision(
+                                    || async {
+                                        checks.fetch_add(1, Ordering::Relaxed);
+                                        q.cluster_revision(&db).await
+                                    },
+                                    |ver| {
+                                        checks.fetch_add(1, Ordering::Relaxed);
+                                        let (q, db) = (&q, &db);
+                                        async move { q.grant_cluster_revision(db, &ver).await }
+                                    },
+                                )
                                 .await?;
                             true
                         } else if fast {
