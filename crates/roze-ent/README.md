@@ -130,8 +130,10 @@ for db in database_runtime.primaries() {
 
 The business transaction appends an immutable deletion plan before commit.
 Rollback discards both. After commit the client tries deletion and acknowledgement
-up to three times with 5 ms then 15 ms backoff. Redis and SQL acknowledgement each get
-600/600/900 ms per attempt. Cluster deletes run up to eight same-slot
+up to three times with 5 ms then 15 ms backoff. Redis gets 600/600/900 ms.
+SQL acknowledgement has independent attempts of 5000/1500/1500 ms.
+This lets a slow first acknowledgement finish without tearing down the
+database connection. The error chain identifies the failed stage. Cluster deletes run up to eight same-slot
 pairs concurrently. A Redis health check warms the shared connection
 and retries transient connection failures with bounded PING attempts. A successful
 deletion is remembered for the remaining attempts. An error downcastable to

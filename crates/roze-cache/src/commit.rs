@@ -78,31 +78,43 @@ where
     if plan.is_empty() {
         return Ok(());
     }
-    let mut deleted = false;
+    // A congested SQL commit may have already applied the DELETE. Cancelling
+    // it also discards the pooled connection and queues a new handshake.
+    // Keep a single slow acknowledgement alive within its own total budget.
+    retry_stage(plan, "Redis delete", [600, 600, 900], &mut delete).await?;
+    retry_stage(
+        plan,
+        "SQL outbox acknowledgement",
+        [5000, 1500, 1500],
+        &mut ack,
+    )
+    .await
+}
+
+async fn retry_stage<T, F, Fut>(
+    plan: &InvalidationPlan,
+    stage: &'static str,
+    budgets: [u64; 3],
+    run: &mut F,
+) -> Result<(), PostCommitInvalidationError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
     let mut delays = [5, 15].into_iter();
-    // Give queued operations time to complete before sending duplicates.
-    for ms in [600, 600, 900] {
-        let result = async {
-            if !deleted {
-                tokio::time::timeout(Duration::from_millis(ms), delete()).await??;
-                deleted = true;
-            }
-            tokio::time::timeout(Duration::from_millis(ms), ack()).await??;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-        match result {
-            Ok(()) => return Ok(()),
-            Err(source) => match delays.next() {
-                Some(delay) => tokio::time::sleep(Duration::from_millis(delay)).await,
-                None => {
-                    return Err(PostCommitInvalidationError {
-                        plan: plan.clone(),
-                        source,
-                    })
-                }
-            },
-        }
+    for ms in budgets {
+        let source = match tokio::time::timeout(Duration::from_millis(ms), run()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(e) => e.into(),
+        };
+        let Some(delay) = delays.next() else {
+            return Err(PostCommitInvalidationError {
+                plan: plan.clone(),
+                source: source.context(stage),
+            });
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     unreachable!()
 }
@@ -156,6 +168,30 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((deletes, acks), (1, 2));
+        assert_eq!((deletes, acks), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_has_its_own_retries_and_diagnostic() {
+        let (mut deletes, mut acks) = (0, 0);
+        let err = deliver_after_commit(
+            &InvalidationPlan::new().key("test"),
+            || {
+                deletes += 1;
+                let n = deletes;
+                async move {
+                    anyhow::ensure!(n == 3, "busy");
+                    Ok(1)
+                }
+            },
+            || {
+                acks += 1;
+                async { anyhow::bail!("connection lost") }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((deletes, acks), (3, 3));
+        assert_eq!(err.source.to_string(), "SQL outbox acknowledgement");
     }
 }
