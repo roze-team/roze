@@ -9,8 +9,6 @@ pub(crate) const ADMIN_PERMISSIONS: &[&str] = &[
     "merchant:comment:moderate",
     "merchant:comment:read",
     "merchant:comment:reply",
-    "merchant:context:list",
-    "merchant:context:select",
     "merchant:hospital:read",
     "merchant:hospital:select",
     "merchant:hospital:supply:read",
@@ -23,8 +21,10 @@ pub(crate) const ADMIN_PERMISSIONS: &[&str] = &[
     "merchant:role:write",
     "platform:activity:moderate",
     "platform:activity:read",
+    "platform:activity:write",
     "platform:catalog:moderate",
     "platform:catalog:read",
+    "platform:content:read",
     "platform:liability:decide",
     "platform:liability:read",
     "platform:merchant:annual-fee:update",
@@ -37,6 +37,7 @@ pub(crate) const ADMIN_PERMISSIONS: &[&str] = &[
     "platform:merchant:read",
     "platform:merchant:review",
     "platform:merchant:status:update",
+    "platform:orders:read",
     "platform:overview:read",
     "platform:refund:create",
     "platform:refund:read",
@@ -101,6 +102,27 @@ mod admin_permission_compat_tests {
 mod admin_permission_propagation_tests {
     use crate::{AuthContext, Context};
     #[test]
+    fn self_service_permissions_are_only_propagated_when_explicit() {
+        let admin = Context::background().with_auth(AuthContext {
+            subject: "1".into(),
+            roles: vec!["admin".into()],
+            tenant: None,
+        });
+        for name in ["merchant:context:list", "merchant:context:select"] {
+            assert!(!admin
+                .with_permissions(["*:*:*"])
+                .permissions()
+                .iter()
+                .any(|p| p == name));
+            assert!(admin
+                .with_permissions(["*:*:*", name])
+                .permissions()
+                .iter()
+                .any(|p| p == name));
+        }
+    }
+
+    #[test]
     fn full_admin_expands_explicit_permissions_for_legacy_rpc_peers() {
         let admin = Context::background()
             .with_auth(AuthContext {
@@ -120,6 +142,17 @@ mod admin_permission_propagation_tests {
             crate::PERMISSIONS_METADATA_KEY
         )];
         assert_eq!(wire, &admin.permissions().join(","));
+        for required in [
+            "platform:activity:write",
+            "platform:content:read",
+            "platform:orders:read",
+        ] {
+            assert_eq!(
+                wire.split(',').filter(|p| *p == required).count(),
+                1,
+                "{required}"
+            );
+        }
         let restored = Context::from_propagation_headers(&headers);
         assert_eq!(
             restored.permissions().len(),
