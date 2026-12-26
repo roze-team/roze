@@ -78,8 +78,9 @@ The direction is Rust-native microservice ergonomics with explicit generated bou
 - Generated layout: handlers, logic, service context, config, and proto are generated from IDL.
 - REST: `roze_http`, `tower`, and `tower-http` with `roze-result::ApiResponse`, `roze-error::RozeError`, and Roze middleware boundaries.
 - RPC: `roze-grpc` wraps tonic build/runtime APIs, and `rpc.rs` adapts gRPC requests into shared `logic`.
-- ORM: SeaORM is the default generated SQL model scaffold; `--orm toasty`
-  explicitly selects Toasty. Shared ORM request contracts live in `roze-orm`.
+- ORM: [`roze-ent`](crates/roze-ent/README.md) is the default SQL runtime.
+  Pass `--orm toasty` to generate Toasty models.
+  Shared ORM request contracts live in `roze-orm`.
 - DTM: distributed transaction coordination lives in the independent
   [`roze-dtm`](https://github.com/roze-team/roze-dtm) companion project; pin
   and validate it with the [integration contract](docs/integrations/roze-dtm.md).
@@ -220,7 +221,7 @@ when they are created inside a workspace. This keeps generated `build.rs`
 aligned with current Roze templates even if the parent workspace moves to Rust
 2024.
 
-Roze keeps SeaORM/sqlx sqlite support in the framework, but generated Toasty
+Roze keeps SQLite support in the `roze-ent` runtime, but generated Toasty
 dependencies default to MySQL/PostgreSQL only. This avoids duplicate
 `libsqlite3-sys` `links = "sqlite3"` conflicts when generated services also use
 `roze-db`.
@@ -315,14 +316,15 @@ rozectl doc service --api example/user.api --out SERVICE.md
 ```
 
 `rozectl model generate example/user.model --out apps/roze-example` writes a
-SeaORM model scaffold into an existing service. The model generator
+`roze-ent` model scaffold into an existing service. The model generator
 supports both the existing DSL and SQL DDL via `--format auto|dsl|sql`.
 The DSL supports `table`, `primary`, `cache`, `cache_ttl_secs`, and repeated
 `field` lines.
 
-Model parsing, normalization, SQL/Mongo inspection, and SeaORM/Toasty/MongoDB
+Model parsing, normalization, SQL/Mongo inspection, and Toasty/MongoDB
 rendering come from the independently versioned `roze-ent` library pinned by
-`rozectl`. `roze-ent` also returns structured Cargo dependency names,
+`rozectl`. The CLI binds the normalized SQL schema to the workspace runtime.
+The schema compiler also returns structured Cargo dependency names,
 compatible versions, features, and runtime capability requirements; the CLI
 consumes them as the host adapter for project wiring, formatting, and the
 current Roze dependency revision. Mongo generation
@@ -331,8 +333,8 @@ required dependencies and features using the target project's workspace, path,
 or pinned Git source. Mongo `--update` does not require an ORM selection.
 
 `rozectl model inspect users --db-kind sqlite --db-url sqlite::memory: --out apps/roze-example`
-inspects an existing SQL table and emits the same SeaORM-based model scaffold.
-Postgres, MySQL, and MongoDB are also supported through `--db-kind`. SeaORM is
+inspects an existing SQL table and emits the same `roze-ent` model scaffold.
+Postgres, MySQL, and MongoDB are also supported through `--db-kind`. `roze-ent` is
 the default SQL ORM for generated database code. Pass `--orm toasty` to
 explicitly generate Toasty-style SQL modules instead:
 
@@ -353,10 +355,11 @@ include single-table primary/cache-key
 lookup, `list`, `insert`, `update`, `delete_by_<primary>`, `count`, paginated
 query, equality/IN/range filters, nullable equality/`IS NULL` filters, typed sorting, batch insert/delete,
 soft-delete helpers, and tenant-scoped lookup when matching columns are
-configured or inferred. SeaORM output uses the same repository surface with
-set-based batch operations. Toasty and SeaORM repositories both include local
-transaction helpers; SeaORM passes `sea_orm::DatabaseTransaction` to the
-callback. Field metadata is generated separately as
+configured or inferred. The default `roze-ent` repositories accept a pool
+or transaction via `UserRepository::on(&db)` and support scoped CRUD,
+relation queries, batched eager loading, pagination and bulk mutations.
+Use the [model client](crates/roze-ent/README.md) for transaction-aware
+cache invalidation and application hooks. Field metadata is generated separately as
 `src/model/<model>_fields.rs`, exporting table constants and `{Model}Field`
 enums for codegen, validation, and AI-readable context. Handwritten model or
 repository extensions belong in `src/model/<model>_ext.rs`; `--update`
@@ -402,7 +405,7 @@ rozectl model inspect users \
   --out apps/roze-example
 ```
 
-The generated SeaORM model keeps the schema name in the entity attributes.
+The generated `roze-ent` model keeps the schema name in `Entity::SCHEMA`.
 For Toasty, choose the schema/database through the Toasty driver configuration.
 
 `rozectl search generate example/user.search --engine elasticsearch --out apps/roze-example`
@@ -439,7 +442,7 @@ Supported SQL input focuses on common MySQL and Postgres DDL:
 PostgreSQL `BIGINT`, `BIGSERIAL`, and `INT8` generate signed `i64` fields;
 unsigned `u64` is reserved for explicitly unsigned types such as MySQL
 `BIGINT UNSIGNED`. PostgreSQL `TIMESTAMP` and `TIMESTAMPTZ` remain distinct as
-`.ent` `timestamp` and `timestamptz` fields and generate SeaORM `DateTime` and
+`.ent` `timestamp` and `timestamptz` fields and generate `roze-ent` `DateTime` and
 `DateTimeUtc` fields with chrono support enabled automatically. Toasty output
 uses `jiff::civil::DateTime` for `timestamp` and `jiff::Timestamp` for
 `timestamptz`, including nullable fields, and enables Toasty's `jiff` feature
@@ -504,6 +507,17 @@ cargo test -p rozectl postgres
 ```bash
 export ROZECTL_TEST_MYSQL_URL=mysql://root:root@127.0.0.1:3306/roze
 cargo test -p rozectl mysql
+```
+
+The generated repository tests use a separate Redis namespace for each run.
+Set the matching SQL URL above and run the corresponding parity gate against
+disposable test services. Without `ROZECTL_TEST_REDIS_URL`, the local fixture
+uses an in-memory cache. Both SQL jobs in CI supply Redis.
+
+```bash
+export ROZECTL_TEST_REDIS_URL=redis://127.0.0.1:6379/
+bash scripts/model-parity-gate.sh postgres
+bash scripts/model-parity-gate.sh mysql
 ```
 
 The CI workflow runs these slices separately and also checks the `rozectl`

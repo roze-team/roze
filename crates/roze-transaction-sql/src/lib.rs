@@ -11,12 +11,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use roze_ent::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, QueryResult, Statement,
+    Value,
+};
 use roze_transaction::{
     OutboxMessage, OutboxSettlement, OutboxStatus, OutboxStore, TransactionalOutbox,
-};
-use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbBackend,
-    QueryResult, SqlErr, Statement, TransactionTrait, Value,
 };
 use tokio::sync::Notify;
 
@@ -84,7 +84,7 @@ impl SqlOutboxStore {
         })
     }
 
-    pub fn backend(&self) -> DatabaseBackend {
+    pub fn backend(&self) -> DbBackend {
         self.backend
     }
 
@@ -130,11 +130,11 @@ impl SqlOutboxStore {
             .database
             .execute(Statement::from_sql_and_values(self.backend, sql, values))
             .await?;
-        if result.rows_affected() > 0 {
+        if result > 0 {
             roze_metrics::record_outbox_event(driver_name(self.backend), "replayed");
             self.notifier.notify_one();
         }
-        Ok(result.rows_affected() > 0)
+        Ok(result > 0)
     }
 
     pub async fn cleanup_published(&self, limit: usize) -> Result<u64> {
@@ -158,7 +158,7 @@ impl SqlOutboxStore {
                 [Value::BigInt(Some(limit))],
             ))
             .await?;
-        Ok(result.rows_affected())
+        Ok(result)
     }
 
     async fn enqueue_on<C>(&self, connection: &C, message: &OutboxMessage) -> Result<bool>
@@ -173,13 +173,8 @@ impl SqlOutboxStore {
             ))
             .await;
         let inserted = match result {
-            Ok(result) => result.rows_affected() == 1,
-            Err(error)
-                if self.backend == DbBackend::MySql
-                    && matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) =>
-            {
-                false
-            }
+            Ok(result) => result == 1,
+            Err(error) if self.backend == DbBackend::MySql && error.is_unique_violation() => false,
             Err(error) => return Err(error.into()),
         };
         self.record_enqueue(inserted);
@@ -415,8 +410,7 @@ impl OutboxStore for SqlOutboxStore {
                     Value::BigInt(Some(millis_to_i64(lease)?)),
                 ],
             ))
-            .await?
-            .rows_affected();
+            .await?;
         if affected > 0 {
             roze_metrics::record_outbox_event(driver_name(self.backend), metric);
         }
@@ -459,24 +453,24 @@ fn encode_message(message: &OutboxMessage) -> Result<Vec<Value>> {
 }
 
 fn decode_message(row: QueryResult) -> Result<OutboxMessage> {
-    let status: String = row.try_get("", "status")?;
-    let headers: String = row.try_get("", "headers_json")?;
-    let payload: String = row.try_get("", "payload_json")?;
-    let attempts: i32 = row.try_get("", "attempts")?;
-    let next_attempt: Option<i64> = row.try_get("", "next_attempt_millis")?;
-    let lease_until: Option<i64> = row.try_get("", "lease_until_millis")?;
+    let status: String = row.try_get("status")?;
+    let headers: String = row.try_get("headers_json")?;
+    let payload: String = row.try_get("payload_json")?;
+    let attempts: i32 = row.try_get("attempts")?;
+    let next_attempt: Option<i64> = row.try_get("next_attempt_millis")?;
+    let lease_until: Option<i64> = row.try_get("lease_until_millis")?;
     Ok(OutboxMessage {
-        id: row.try_get("", "id")?,
-        topic: row.try_get("", "topic")?,
-        key: row.try_get("", "message_key")?,
+        id: row.try_get("id")?,
+        topic: row.try_get("topic")?,
+        key: row.try_get("message_key")?,
         headers: serde_json::from_str::<BTreeMap<String, String>>(&headers)?,
-        idempotency_key: row.try_get("", "idempotency_key")?,
+        idempotency_key: row.try_get("idempotency_key")?,
         payload: serde_json::from_str(&payload)?,
         status: parse_status(&status)?,
         attempts: u32::try_from(attempts).context("outbox attempts must not be negative")?,
         next_attempt_millis: next_attempt.map(i64_to_millis).transpose()?,
         lease_until_millis: lease_until.map(i64_to_millis).transpose()?,
-        last_error: row.try_get("", "last_error")?,
+        last_error: row.try_get("last_error")?,
     })
 }
 
@@ -562,7 +556,6 @@ fn tracing_claim(claim_id: u64, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::Database;
 
     #[test]
     fn migrations_define_claim_and_dead_letter_indexes() {
@@ -612,7 +605,9 @@ mod tests {
     }
 
     async fn real_database_outbox_evidence(url: &str) {
-        let database = Database::connect(url).await.expect("connect database");
+        let database = DatabaseConnection::connect(url, Default::default())
+            .await
+            .expect("connect database");
         let table = format!(
             "roze_outbox_test_{}_{}",
             std::process::id(),

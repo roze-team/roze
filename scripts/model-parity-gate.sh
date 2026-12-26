@@ -21,9 +21,9 @@ run_local_gate() {
   cargo fmt --all -- --check
   cargo test -p roze-orm
   cargo test -p roze-migration -- --skip postgres_live --skip mysql_live
-  cargo test -p rozectl generator::model::tests -- --skip generated_sea_orm_model_crate_compiles --skip generated_toasty_model_crate_compiles
-  cargo test -p rozectl generated_sea_orm_model_crate_compiles -- --ignored --nocapture
-  cargo test -p rozectl generated_sea_orm_sqlite_runtime_evidence -- --ignored --nocapture
+  cargo test -p rozectl generator::model::tests -- --skip generated_toasty_model_crate_compiles
+  cargo test -p roze-ent@1.0.0 --test runtime
+  cargo test -p rozectl --lib generated_ent_graph_cache_and_batch_sqlite -- --ignored --nocapture
   cargo test -p rozectl generated_toasty_model_crate_compiles -- --ignored --nocapture
   cargo test -p rozectl generated_toasty_runtime_fixture_compiles -- --ignored --nocapture
   cargo clippy -p roze-orm -p roze-migration -p rozectl --all-targets -- -D warnings
@@ -43,12 +43,14 @@ case "$mode" in
     : "${ROZECTL_TEST_POSTGRES_URL:?ROZECTL_TEST_POSTGRES_URL is required}"
     cargo test -p roze-migration postgres_live_apply_and_rollback_evidence -- --nocapture
     cargo test -p rozectl postgres -- --nocapture
+    cargo test -p rozectl --lib generated_ent_graph_cache_and_batch_postgres -- --ignored --nocapture
     write_evidence postgres
     ;;
   mysql)
     : "${ROZECTL_TEST_MYSQL_URL:?ROZECTL_TEST_MYSQL_URL is required}"
     cargo test -p roze-migration mysql_live_apply_and_rollback_evidence -- --nocapture
     cargo test -p rozectl mysql -- --nocapture
+    cargo test -p rozectl --lib generated_ent_graph_cache_and_batch_mysql -- --ignored --nocapture
     write_evidence mysql
     ;;
   all)
@@ -58,7 +60,9 @@ case "$mode" in
     cargo test -p roze-migration postgres_live_apply_and_rollback_evidence -- --nocapture
     cargo test -p roze-migration mysql_live_apply_and_rollback_evidence -- --nocapture
     cargo test -p rozectl postgres -- --nocapture
+    cargo test -p rozectl --lib generated_ent_graph_cache_and_batch_postgres -- --ignored --nocapture
     cargo test -p rozectl mysql -- --nocapture
+    cargo test -p rozectl --lib generated_ent_graph_cache_and_batch_mysql -- --ignored --nocapture
     write_evidence sqlite
     write_evidence postgres
     write_evidence mysql

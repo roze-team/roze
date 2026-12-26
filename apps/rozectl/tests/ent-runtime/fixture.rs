@@ -1,0 +1,361 @@
+// Compiled after rozectl generates the model modules in a temporary service.
+mod model;
+mod svc;
+use model::*;
+use roze_ent::{ConnectionTrait, DatabaseConnection, FromRow, PoolOptions, Statement};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct CountReads<'a>(&'a DatabaseConnection, AtomicUsize);
+#[async_trait::async_trait]
+impl ConnectionTrait for CountReads<'_> {
+    fn get_database_backend(&self) -> roze_ent::DbBackend {
+        self.0.get_database_backend()
+    }
+    async fn query_all(
+        &self,
+        s: roze_ent::Statement,
+    ) -> Result<Vec<roze_ent::QueryResult>, roze_ent::DbErr> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.query_all(s).await
+    }
+    async fn execute(&self, s: roze_ent::Statement) -> Result<u64, roze_ent::DbErr> {
+        self.0.execute(s).await
+    }
+    async fn execute_unprepared(&self, s: &str) -> Result<(), roze_ent::DbErr> {
+        self.0.execute_unprepared(s).await
+    }
+}
+struct Hooks(AtomicUsize);
+impl UserMutationHooks for Hooks {
+    fn after_write(&self, _: &str, n: u64) -> anyhow::Result<()> {
+        self.0.fetch_add(n as usize, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let url = std::env::var("ENT_TEST_URL").unwrap_or_else(|_| "sqlite::memory:".into());
+    let db = DatabaseConnection::connect(
+        &url,
+        PoolOptions {
+            max: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    for statement in "
+        CREATE TEMPORARY TABLE ent_test_users(id BIGINT PRIMARY KEY,name VARCHAR(100) UNIQUE,score INTEGER);
+        CREATE TEMPORARY TABLE ent_test_orders(id BIGINT PRIMARY KEY,user_id BIGINT,deleted BOOLEAN);
+        CREATE TEMPORARY TABLE ent_test_groups(id BIGINT PRIMARY KEY);
+        CREATE TEMPORARY TABLE ent_test_memberships(user_id BIGINT,group_id BIGINT,PRIMARY KEY(user_id,group_id));
+        CREATE TEMPORARY TABLE ent_test_sessions(id BIGINT PRIMARY KEY,member_user BIGINT,member_group BIGINT,owner_id BIGINT);
+        INSERT INTO ent_test_orders VALUES (1,1,FALSE),(2,1,TRUE),(3,2,FALSE),(4,NULL,FALSE);
+        INSERT INTO ent_test_groups VALUES(5),(6);
+        INSERT INTO ent_test_memberships VALUES(1,5),(1,6),(2,6);
+        INSERT INTO ent_test_sessions VALUES(11,1,5,1),(12,2,5,2);
+    ".split(';').map(str::trim).filter(|s|!s.is_empty()){
+        db.execute_unprepared(statement).await?;
+    }
+    #[derive(FromRow)]
+    struct OrderProjection {
+        id: i64,
+        user_id: Option<i64>,
+    }
+    let backend = db.get_database_backend();
+    let tx = db.begin().await?;
+    let order = OrderProjection::query(Statement::new(
+        backend,
+        "SELECT id, user_id FROM ent_test_orders WHERE id = 4",
+    ))
+    .one(&tx)
+    .await?
+    .unwrap();
+    assert_eq!((order.id, order.user_id), (4, None));
+    tx.rollback().await?;
+    let orders = OrderProjection::query(Statement::new(
+        backend,
+        "SELECT id, user_id FROM ent_test_orders ORDER BY id",
+    ))
+    .all(&db)
+    .await?;
+    assert_eq!(orders.len(), 4);
+    assert_eq!(orders[0].user_id, Some(1));
+    if backend == roze_ent::DbBackend::Postgres {
+        let matches = OrderProjection::query(Statement::from_sql_and_values(
+            backend,
+            "SELECT id, user_id FROM ent_test_orders WHERE id = ANY($1) AND id::text = ANY($2)",
+            [vec![1_i64, 2].into(), vec!["2".to_owned()].into()],
+        ))
+        .all(&db)
+        .await?;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, 2);
+        let row = db
+            .query_one(Statement::new(
+                backend,
+                "SELECT ARRAY[1,2]::bigint[] AS ids, ARRAY['one','two']::text[] AS names",
+            ))
+            .await?
+            .unwrap();
+        assert_eq!(row.try_get::<Vec<i64>>("ids")?, [1, 2]);
+        assert_eq!(row.try_get::<Vec<String>>("names")?, ["one", "two"]);
+    }
+    let ctx = svc::ServiceContext {
+        db,
+        cache: Some(svc::TestCache::connect().await?),
+    };
+    let cache = ctx.cache.as_ref().unwrap();
+    let hooks = Hooks(AtomicUsize::new(0));
+    let client = ctx.model().use_user_mutation_hooks(&hooks);
+    let users = client.user();
+    let orders = client.order();
+    let members = client.membership();
+    let groups = client.group();
+    let sessions = client.session();
+    assert!(users.find_by_id(1).await?.is_none());
+    users
+        .insert_many(vec![
+            UserModel {
+                id: 1,
+                name: "Ada".into(),
+                score: Some(4),
+            },
+            UserModel {
+                id: 2,
+                name: "Bob".into(),
+                score: None,
+            },
+        ])
+        .await?;
+    assert_eq!(hooks.0.load(Ordering::SeqCst), 2);
+    assert_eq!(users.find_by_id(1).await?.unwrap().name, "Ada");
+    assert_eq!(users.find_by_name("Ada".into()).await?.unwrap().id, 1);
+    assert!(users.find_by_name("Alice".into()).await?.is_none());
+    let before = cache.snapshot().await?;
+    assert_eq!(before.len(), 3);
+    assert!(users
+        .insert_many(vec![
+            UserModel {
+                id: 3,
+                name: "Clara".into(),
+                score: None
+            },
+            UserModel {
+                id: 1,
+                name: "Duplicate".into(),
+                score: None
+            }
+        ])
+        .await
+        .is_err());
+    assert_eq!(users.count().await?, 2);
+    assert_eq!(hooks.0.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.snapshot().await?, before);
+    assert!(users
+        .update_many()
+        .policy(vec![], || anyhow::anyhow!("denied"))
+        .set_name("blocked".into())
+        .save()
+        .await
+        .is_err());
+    assert_eq!(cache.snapshot().await?, before);
+    let rolled_back: anyhow::Result<()> = client
+        .transaction(|tx| {
+            Box::pin(async move {
+                tx.user()
+                    .update_many()
+                    .where_(user::id_eq(1))
+                    .set_name("Alice".into())
+                    .save()
+                    .await?;
+                assert_eq!(tx.user().find_by_id(1).await?.unwrap().name, "Alice");
+                anyhow::bail!("rollback")
+            })
+        })
+        .await;
+    assert_eq!(rolled_back.unwrap_err().to_string(), "rollback");
+    assert_eq!(cache.snapshot().await?, before);
+    client
+        .transaction(|tx| {
+            Box::pin(async move {
+                tx.user()
+                    .update_many()
+                    .where_(user::id_eq(1))
+                    .set_name("Alice".into())
+                    .save()
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    assert!(cache.snapshot().await?.is_empty());
+    assert_eq!(users.find_by_name("Alice".into()).await?.unwrap().id, 1);
+    assert!(users.find_by_name("Ada".into()).await?.is_none());
+    assert_eq!(
+        users
+            .update_many()
+            .where_any([user::id_eq(1), user::id_eq(2)])
+            .add_score(3)
+            .await?,
+        2
+    );
+    assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(7));
+    assert_eq!(users.find_by_id(2).await?.unwrap().score, None);
+    {
+        let db = CountReads(&ctx.db, AtomicUsize::new(0));
+        let roots = UserRepository::on(&db);
+        let join = MembershipRepository::on(&db);
+        let target = GroupRepository::on(&db);
+        let loaded = roots.query().all_with_groups(&join, &target).await?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(db.1.swap(0, Ordering::SeqCst), 3);
+        SessionRepository::on(&db)
+            .query()
+            .all_with_membership(&join)
+            .await?;
+        assert_eq!(db.1.swap(0, Ordering::SeqCst), 2);
+        roots
+            .query()
+            .all_with_orders_then_user(&OrderRepository::on(&db), &roots)
+            .await?;
+        assert_eq!(db.1.load(Ordering::SeqCst), 3);
+    }
+    let page = users
+        .query()
+        .has_groups(&groups, &members)
+        .await?
+        .order_by_id_desc()
+        .paginate(2, 1)
+        .page()
+        .await?;
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].id, 1);
+    assert_eq!(
+        orders.query().where_(order::not_has_user()).count().await?,
+        1
+    );
+    let pair = users
+        .query()
+        .order_by_id_asc()
+        .all_with_orders_and_groups(&orders, &members, &groups)
+        .await?;
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0].orders.len(), 1);
+    assert_eq!(pair[0].groups.len(), 2);
+    assert_eq!(pair[1].groups.len(), 1);
+    let mixed = sessions
+        .query()
+        .order_by_id_asc()
+        .all_with_membership_and_owner(&members, &users)
+        .await?;
+    assert_eq!(mixed[0].membership.as_ref().unwrap().group_id, 5);
+    assert!(mixed[1].membership.is_none());
+    assert_eq!(mixed[1].owner.as_ref().unwrap().id, 2);
+    let tree = users
+        .query()
+        .where_(user::id_eq(1))
+        .all_with_groups_nested(&members, &groups, |q| {
+            q.all_with_users_then_orders(&members, &users, &orders)
+        })
+        .await?;
+    assert_eq!(tree[0].edge.iter().map(|g| g.edge.len()).sum::<usize>(), 3);
+    assert!(tree[0]
+        .edge
+        .iter()
+        .flat_map(|g| &g.edge)
+        .all(|u| u.edge.len() == 1));
+    assert_eq!(
+        orders.query().not_has_user(&users).await?.only().await?.id,
+        4
+    );
+    assert_eq!(
+        users
+            .query()
+            .where_groups_without(&groups, &members, [group::id_eq(5)])
+            .await?
+            .only()
+            .await?
+            .id,
+        2
+    );
+    assert_eq!(
+        users
+            .query()
+            .where_groups_with(&groups, &members, [group::id_eq(5)])
+            .await?
+            .count()
+            .await?,
+        1
+    );
+    assert_eq!(
+        sessions
+            .query()
+            .has_membership(&members)
+            .await?
+            .count()
+            .await?,
+        1
+    );
+    assert_eq!(
+        orders
+            .query()
+            .where_user_with(&users, [user::name_icontains("ali")])
+            .await?
+            .first()
+            .await?
+            .unwrap()
+            .id,
+        1
+    );
+    assert_eq!(
+        members
+            .delete_many_by_keys(vec![
+                MembershipKey {
+                    user_id: 1,
+                    group_id: 5
+                },
+                MembershipKey {
+                    user_id: 2,
+                    group_id: 6
+                }
+            ])
+            .await?,
+        2
+    );
+    assert_eq!(members.count().await?, 1);
+    let ada = users.find_by_id(1).await?.unwrap();
+    let group = groups.find_by_id(5).await?.unwrap();
+    ada.add_groups(&group, &members).await?;
+    assert_eq!(ada.query_groups(&members, &groups).await?.len(), 2);
+    assert_eq!(ada.remove_groups(&group, &members).await?, 1);
+    assert_eq!(ada.clear_groups(&members).await?, 1);
+    assert_eq!(
+        orders
+            .update_many()
+            .where_(order::id_eq(4))
+            .set_user(&ada)
+            .save()
+            .await?,
+        1
+    );
+    assert_eq!(orders.query().not_has_user(&users).await?.count().await?, 0);
+    assert_eq!(
+        orders
+            .update_many()
+            .where_(order::id_eq(4))
+            .clear_user()
+            .save()
+            .await?,
+        1
+    );
+    assert_eq!(orders.soft_delete_many_by_ids(vec![1, 3]).await?, 2);
+    assert_eq!(orders.count().await?, 1);
+    assert_eq!(users.delete_many_by_ids(vec![]).await?, 0);
+    assert_eq!(users.delete_many_by_ids(vec![1, 2]).await?, 2);
+    assert!(users.find_by_id(1).await?.is_none());
+    cache.cleanup().await?;
+    println!("SQL backend {:?}", ctx.db.get_database_backend());
+    println!("graph, cache, transactions and bulk writes passed");
+    Ok(())
+}

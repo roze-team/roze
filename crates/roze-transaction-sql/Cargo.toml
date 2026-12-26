@@ -6,9 +6,9 @@ version.workspace = true
 
 [features]
 default = ["toasty", "mysql", "postgres", "sqlite"]
-mysql = ["sea-orm/sqlx-mysql"]
-postgres = ["sea-orm/sqlx-postgres"]
-sqlite = ["sea-orm/sqlx-sqlite"]
+mysql = ["roze-ent/mysql"]
+postgres = ["roze-ent/postgres"]
+sqlite = ["roze-ent/sqlite"]
 toasty = ["dep:toasty", "dep:mysql_async"]
 
 [dependencies]
@@ -17,7 +17,7 @@ async-trait.workspace = true
 mysql_async = { version = "0.37", default-features = false, optional = true }
 roze-metrics = { path = "../roze-metrics" }
 roze-transaction = { path = "../roze-transaction" }
-sea-orm.workspace = true
+roze-ent.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

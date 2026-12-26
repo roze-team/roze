@@ -1,0 +1,23 @@
+[package]
+name = "roze-ent"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Roze entity runtime for SQL databases"
+
+[features]
+default = ["mysql", "postgres", "sqlite"]
+mysql = ["sqlx/mysql"]
+postgres = ["sqlx/postgres"]
+sqlite = ["sqlx/sqlite"]
+
+[dependencies]
+roze-ent-derive = { path = "../roze-ent-derive" }
+sqlx = { workspace = true, features = ["chrono", "rust_decimal", "json"] }
+tokio.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+log.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true

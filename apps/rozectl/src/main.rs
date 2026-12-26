@@ -69,8 +69,8 @@ enum ModelFormat {
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 enum ModelOrm {
     #[default]
-    #[value(name = "sea-orm")]
-    SeaOrm,
+    #[value(name = "roze-ent")]
+    RozeEnt,
     Toasty,
 }
 
@@ -140,7 +140,7 @@ impl From<ModelFormat> for generator::model::ModelFormat {
 impl From<ModelOrm> for generator::model::ModelOrm {
     fn from(value: ModelOrm) -> Self {
         match value {
-            ModelOrm::SeaOrm => Self::SeaOrm,
+            ModelOrm::RozeEnt => Self::RozeEnt,
             ModelOrm::Toasty => Self::Toasty,
         }
     }
@@ -876,8 +876,9 @@ enum DiffCommands {
         roze_source: RozeSource,
         #[arg(long, value_enum, default_value_t)]
         format: ModelFormat,
-        #[arg(long, value_enum, default_value_t)]
-        orm: ModelOrm,
+        /// Override the SQL backend selected by roze-ent.
+        #[arg(long, value_enum)]
+        orm: Option<ModelOrm>,
     },
 }
 
@@ -4794,12 +4795,13 @@ fn run_diff(command: DiffCommands, registry: &generator::GeneratorRegistry) -> a
             orm,
         } => {
             let mode = diff_mode(&out);
+            let orm = resolve_diff_model_orm(&out, format, orm)?;
             let command = GeneratorCommand::ModelGenerate {
                 schema,
                 out: PathBuf::new(),
                 options: GenerateOptions::new(mode, roze_source.into()),
                 format: format.into(),
-                orm: orm.into(),
+                orm,
             };
             (out, command)
         }
@@ -4812,6 +4814,23 @@ fn run_diff(command: DiffCommands, registry: &generator::GeneratorRegistry) -> a
         print!("{report}");
     }
     Ok(())
+}
+
+fn resolve_diff_model_orm(
+    out: &Path,
+    format: ModelFormat,
+    requested: Option<ModelOrm>,
+) -> anyhow::Result<generator::model::ModelOrm> {
+    // A preview can target an explicit backend without switching the project.
+    if let Some(orm) = requested {
+        return Ok(orm.into());
+    }
+    let mode = if out.join("src/model/mod.rs").is_file() || out.join("Cargo.toml").is_file() {
+        GenerateMode::Update
+    } else {
+        GenerateMode::Create
+    };
+    resolve_generate_model_orm(out, mode, format, None, false)
 }
 
 fn diff_mode(out: &Path) -> GenerateMode {
@@ -5266,6 +5285,30 @@ mod tests {
     }
 
     #[test]
+    fn model_diff_uses_roze_ent_defaults_and_existing_backend() {
+        let cli = Cli::try_parse_from(["rozectl", "diff", "model", "user.sql"]).unwrap();
+        let Commands::Diff {
+            command: DiffCommands::Model { format, orm, .. },
+        } = cli.command
+        else {
+            panic!("expected model diff");
+        };
+        assert!(orm.is_none());
+        let out = temp_test_root("rozectl-diff-orm");
+        assert_eq!(
+            resolve_diff_model_orm(&out, format, orm).unwrap(),
+            generator::model::ModelOrm::RozeEnt
+        );
+        fs::create_dir_all(out.join("src/model")).unwrap();
+        fs::write(out.join("src/model/mod.rs"), "// @roze-model-orm: toasty\n").unwrap();
+        assert_eq!(
+            resolve_diff_model_orm(&out, format, orm).unwrap(),
+            generator::model::ModelOrm::Toasty
+        );
+        fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn mongo_model_update_does_not_require_sql_orm_state() {
         let out = temp_test_root("rozectl-mongo-update-orm");
 
@@ -5273,7 +5316,7 @@ mod tests {
             resolve_generate_model_orm(&out, GenerateMode::Update, ModelFormat::Mongo, None, false)
                 .expect("Mongo update must not inspect SQL ORM state");
 
-        assert_eq!(orm, generator::model::ModelOrm::SeaOrm);
+        assert_eq!(orm, generator::model::ModelOrm::RozeEnt);
     }
 
     #[test]
@@ -6533,7 +6576,7 @@ envFrom: []
 
         let default_orm = Cli::try_parse_from(["rozectl", "model", "generate", "user.sql"])
             .expect("parse default model orm");
-        assert!(matches!(ModelOrm::default(), ModelOrm::SeaOrm));
+        assert!(matches!(ModelOrm::default(), ModelOrm::RozeEnt));
         assert!(matches!(
             default_orm.command,
             Commands::Model {

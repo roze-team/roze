@@ -1,4 +1,4 @@
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, Select};
+use roze_ent::{DatabaseConnection, DbErr, Entity, Select};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, marker::PhantomData, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -345,18 +345,16 @@ pub async fn paginate_select<E>(
     db: &DatabaseConnection,
     select: Select<E>,
     page: PageRequest,
-) -> Result<Page<E::Model>, OrmError>
+) -> Result<Page<E>, OrmError>
 where
-    E: EntityTrait,
-    E::Model: FromQueryResult + Send + Sync + 'static,
+    E: Entity,
 {
     if page.page_size == 0 {
         return Err(OrmError::InvalidPageSize);
     }
 
-    let paginator = select.paginate(db, page.page_size);
-    let total = paginator.num_items().await?;
-    let items = paginator.fetch_page(page.page.saturating_sub(1)).await?;
+    let total = select.count(db).await?;
+    let items = select.page(page.offset(), page.page_size).all(db).await?;
     Ok(Page::new(items, total, page))
 }
 

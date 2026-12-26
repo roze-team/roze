@@ -94,10 +94,10 @@ separate project layout. For starter project creation, `quickstart`,
 `--branch` to read `api.api` or `rpc.api` starter templates before generation.
 
 Generated REST/RPC services pin `edition = "2021"` in their own `Cargo.toml`
-instead of inheriting `edition.workspace`. SeaORM is the default SQL model ORM.
+instead of inheriting `edition.workspace`. The default SQL runtime is `roze-ent`.
 Pass `--orm toasty` when Toasty output is required; generated Toasty
 dependencies use MySQL/PostgreSQL features only, while sqlite support remains
-available through the Roze SeaORM/sqlx stack.
+available through the Roze `roze-ent`/SQLx stack.
 When a generated service is inside a Cargo workspace, its manifest inherits a
 dependency only when that name exists in `[workspace.dependencies]`; otherwise
 the generator emits the standalone explicit version. This supports partial
@@ -777,12 +777,12 @@ Generated REST and RPC `ServiceContext` values expose
 `database.url` are configured, `auto` installs the official
 `roze-transaction-sql::SqlOutboxStore`; production rejects an enabled memory
 store. `ServiceContext::sql_outbox()` exposes the concrete adapter for
-`TransactionalOutbox<sea_orm::DatabaseTransaction>`, so business writes and
+`TransactionalOutbox<roze_ent::DatabaseTransaction>`, so business writes and
 outbox messages can commit atomically. The same store implements
 `TransactionalOutbox<toasty::Transaction>` with the default `toasty` feature.
-SeaORM-only workspaces can set `default-features = false` on
+Workspaces using only `roze-ent` can set `default-features = false` on
 `roze-transaction-sql` to omit Toasty and its separate MySQL driver.
-SeaORM still supports PostgreSQL and MySQL. Enable `features = ["toasty"]`
+`roze-ent` supports PostgreSQL and MySQL. Enable `features = ["toasty"]`
 on any package that uses `enqueue_with_toasty` or Toasty transactions.
 
 `run_outbox_relay` accepts concrete or `dyn roze_mq::Publisher` values, wakes on
@@ -1858,12 +1858,10 @@ generated normalized proto keeps `repeated` and `map` field shapes.
 ## Model generation
 
 The model generator uses Roze-native `generate` and `inspect` commands.
-`roze-ent` is the single source of truth for schema parsing, normalization,
-database inspection, SeaORM/Toasty/MongoDB rendering, and structured model
-project requirements. `rozectl model` is a thin CLI and project-wiring adapter
-over a fixed `roze-ent` Git revision: it consumes requirements contract v2,
-including declared Cargo-compatible versions, features, and runtime
-capabilities, without carrying a second parser or renderer.
+The pinned `roze-ent` schema compiler parses and normalizes schemas, inspects
+databases and stages generated files. The CLI renders the default SQL entities
+against the [workspace runtime](../../crates/roze-ent/README.md). The schema
+compiler continues to render Toasty and MongoDB models.
 
 SQL DDL:
 
@@ -1901,8 +1899,18 @@ rozectl model pg datasource --url postgres://postgres:postgres@127.0.0.1:5432/ro
 rozectl model mongo --collection users --db-url mongodb://127.0.0.1:27017/roze --dir services/user-api
 ```
 
-SeaORM is the default SQL ORM. `--orm toasty` explicitly switches model output
-to Toasty-style modules. Model generation first writes a complete
+New SQL models default to `--orm roze-ent`. Use `--orm toasty` to generate Toasty modules.
+Updates and `rozectl diff model` infer the existing backend from the model
+marker or Cargo dependencies. Legacy SeaORM projects migrate to `roze-ent`.
+Review application-owned extensions before updating. Existing Toasty markers
+are preserved. To change backends explicitly, use `--update --switch-orm --orm roze-ent`.
+
+The [roze-ent runtime guide](../../crates/roze-ent/README.md) covers
+batched edge traversal, relation filters, mutation hooks, transaction-aware
+cache invalidation and bulk writes. The SeaORM examples below describe
+legacy signatures. Use `roze_ent::Entity` and the generated repositories
+when porting ActiveModel calls.
+Model generation first writes a complete
 `src/model/schema.ent` file, then generates Rust model code from that `.ent`
 schema. SQL, DSL, and database inspection are import paths into `.ent`; `.ent`
 is the model codegen source.

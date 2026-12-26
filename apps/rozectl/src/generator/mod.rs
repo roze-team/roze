@@ -13700,7 +13700,7 @@ mod tests {
                 out: PathBuf::from("extension-out"),
                 options: GenerateOptions::new(GenerateMode::Create, DependencySource::Path),
                 format: model::ModelFormat::Ent,
-                orm: model::ModelOrm::SeaOrm,
+                orm: model::ModelOrm::RozeEnt,
             })
             .expect("dispatch");
         assert_eq!(
@@ -13938,7 +13938,7 @@ fn main() {
                     &out,
                     options,
                     model::ModelFormat::Sql,
-                    model::ModelOrm::SeaOrm,
+                    model::ModelOrm::RozeEnt,
                 ),
                 "search" => {
                     let schema = out.join("products.search");
@@ -15001,7 +15001,7 @@ model User {
             &out,
             GenerateOptions::new(GenerateMode::Update, DependencySource::Git),
             model::ModelFormat::Mongo,
-            model::ModelOrm::SeaOrm,
+            model::ModelOrm::RozeEnt,
         )
         .expect("generate Mongo model");
         generate_rest_project(

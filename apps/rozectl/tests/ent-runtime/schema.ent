@@ -1,0 +1,67 @@
+entity User {
+    table "ent_test_users"
+    cache true
+    cache_key id, name
+    cache_ttl_secs 120
+    negative_cache_ttl_secs 9
+    field Int64("id").Primary() {
+    }
+    field String("name").Unique() {
+    }
+    field Int("score").Optional() {
+    }
+    edge From("orders", Order.Type).Ref("user") {
+    }
+    edge To("groups", Group.Type).Through("memberships", Membership.Type) {
+    }
+}
+entity Order {
+    table "ent_test_orders"
+    cache false
+    soft_delete deleted
+    field Int64("id").Primary() {
+    }
+    field Int64("user_id").Optional() {
+    }
+    field Bool("deleted") {
+    }
+    edge To("user", User.Type).Field("user_id").Unique() {
+    }
+}
+entity Group {
+    table "ent_test_groups"
+    cache false
+    field Int64("id").Primary() {
+    }
+    edge From("users", User.Type).Ref("groups").Through("memberships", Membership.Type) {
+    }
+}
+entity Membership {
+    table "ent_test_memberships"
+    cache false
+    Annotations(field.ID("user_id", "group_id"))
+    field Int64("user_id") {
+    }
+    field Int64("group_id") {
+    }
+    edge To("user", User.Type).Field("user_id").Unique().Required() {
+    }
+    edge To("group", Group.Type).Field("group_id").Unique().Required() {
+    }
+}
+entity Session {
+    table "ent_test_sessions"
+    cache false
+    field Int64("id").Primary() {
+    }
+    field Int64("member_user") {
+    }
+    field Int64("member_group") {
+    }
+    field Int64("owner_id") {
+    }
+    edge To("membership", Membership.Type).Field("member_user").Unique().Required().StorageKey(edge.Columns("member_user", "member_group")) {
+    }
+    edge To("owner", User.Type).Field("owner_id").Unique().Required() {
+    }
+}

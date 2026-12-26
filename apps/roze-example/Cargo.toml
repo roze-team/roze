@@ -29,7 +29,7 @@ roze-validation = { path = "../../crates/roze-validation" }
 roze-rpc = { path = "../../crates/roze-rpc" }
 serde.workspace = true
 serde_json.workspace = true
-sea-orm = { workspace = true, features = ["sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+roze-ent.workspace = true
 validator.workspace = true
 tokio.workspace = true
 tower.workspace = true

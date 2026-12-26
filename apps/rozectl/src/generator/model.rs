@@ -20,10 +20,31 @@ pub use roze_ent::{
     model_graph, normalize_model_source_to_ent, parse_models, parse_models_with_format,
     validate_model_graph, ExtensionFileOwnership, InspectDatabaseKind, ModelAnnotation,
     ModelBackend, ModelEdge, ModelExtensionFile, ModelField, ModelFieldValidation, ModelFormat,
-    ModelGenerationGraph, ModelGeneratorExtension, ModelIndex, ModelOrm, ModelProjectRequirements,
-    ModelSpec, ModelThroughEdge, RuntimeCapability, MODEL_GENERATOR_EXTENSION_API_VERSION,
+    ModelGenerationGraph, ModelGeneratorExtension, ModelIndex, ModelProjectRequirements, ModelSpec,
+    ModelThroughEdge, RuntimeCapability, MODEL_GENERATOR_EXTENSION_API_VERSION,
     MODEL_PROJECT_REQUIREMENTS_API_VERSION,
 };
+
+mod ent_runtime;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelOrm {
+    #[default]
+    RozeEnt,
+    Toasty,
+}
+
+// The pinned schema compiler uses its SQL layout for staging .ent files,
+// field metadata and application-owned extensions. Replace its runtime modules
+// before formatting and committing the staged project.
+impl From<ModelOrm> for roze_ent::ModelOrm {
+    fn from(orm: ModelOrm) -> Self {
+        match orm {
+            ModelOrm::RozeEnt => Self::SeaOrm,
+            ModelOrm::Toasty => Self::Toasty,
+        }
+    }
+}
 
 struct RozectlHost {
     dependency: roze_ent::RozeDependency,
@@ -67,6 +88,9 @@ impl roze_ent::HostAdapter for RozectlHost {
     }
 
     fn format_generated_rust(&self, project: &Path, rust_files: &[PathBuf]) -> anyhow::Result<()> {
+        if rust_files.iter().any(|file| file.ends_with("model/mod.rs")) {
+            ent_runtime::render_if_sql(project, &self.logical_out, self.dependency_source)?;
+        }
         super::format_generated_rust_files(project, rust_files)
     }
 }
@@ -85,21 +109,27 @@ fn options(options: GenerateOptions) -> roze_ent::GenerateOptions {
     )
 }
 
-fn mode(mode: GenerateMode) -> roze_ent::GenerateMode {
-    match mode {
-        GenerateMode::Create => roze_ent::GenerateMode::Create,
-        GenerateMode::Update => roze_ent::GenerateMode::Update,
-        GenerateMode::Force => roze_ent::GenerateMode::Force,
-    }
-}
-
 pub fn resolve_model_orm(
     out: &Path,
     generate_mode: GenerateMode,
     requested: Option<ModelOrm>,
     switch_orm: bool,
 ) -> anyhow::Result<ModelOrm> {
-    roze_ent::resolve_model_orm(out, mode(generate_mode), requested, switch_orm)
+    anyhow::ensure!(
+        !switch_orm || (generate_mode == GenerateMode::Update && requested.is_some()),
+        "--switch-orm requires --update and an explicit --orm"
+    );
+    if generate_mode != GenerateMode::Update {
+        return Ok(requested.unwrap_or_default());
+    }
+    let existing = ent_runtime::existing_backend(out)?;
+    if let (Some(current), Some(target)) = (existing, requested) {
+        anyhow::ensure!(
+            current == target || switch_orm,
+            "use --switch-orm to change the existing ORM"
+        );
+    }
+    Ok(requested.or(existing).unwrap_or_default())
 }
 
 pub fn generate_model_project(
@@ -116,7 +146,7 @@ pub fn generate_model_project(
         out,
         options(generate_options),
         format,
-        orm,
+        orm.into(),
         &host,
     );
     rollback_manifest_on_error(out, original_manifest, result)
@@ -137,7 +167,7 @@ pub fn generate_model_project_with_extensions(
         out,
         options(generate_options),
         format,
-        orm,
+        orm.into(),
         extensions,
         &host,
     );
@@ -165,7 +195,7 @@ pub async fn inspect_model_project(
         sample_size,
         out,
         options(generate_options),
-        orm,
+        orm.into(),
         &host,
     )
     .await;
@@ -603,6 +633,114 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "compiles and runs a generated service in a separate Cargo invocation"]
+    fn generated_ent_graph_cache_and_batch_sqlite() -> anyhow::Result<()> {
+        run_generated_graph(None)
+    }
+
+    #[test]
+    #[ignore = "requires the PostgreSQL CI service"]
+    fn generated_ent_graph_cache_and_batch_postgres() -> anyhow::Result<()> {
+        run_generated_graph(Some(std::env::var("ROZECTL_TEST_POSTGRES_URL")?))
+    }
+
+    #[test]
+    #[ignore = "requires the MySQL CI service"]
+    fn generated_ent_graph_cache_and_batch_mysql() -> anyhow::Result<()> {
+        run_generated_graph(Some(std::env::var("ROZECTL_TEST_MYSQL_URL")?))
+    }
+
+    fn run_generated_graph(url: Option<String>) -> anyhow::Result<()> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root");
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("target"));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ent-runtime");
+        let scratch = tempfile::tempdir_in(&target)?;
+        let out = scratch.path().join("service");
+        fs::create_dir_all(out.join("src/svc"))?;
+        fs::copy(fixture.join("svc.rs"), out.join("src/svc/mod.rs"))?;
+        fs::copy(fixture.join("fixture.rs"), out.join("src/main.rs"))?;
+        fs::write(
+            out.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name="ent-graph-test"
+version="0.1.0"
+edition="2021"
+[dependencies]
+roze-orm={{path='{}'}}
+tokio={{version="1",features=["rt-multi-thread","macros"]}}
+[workspace]
+"#,
+                repo.join("crates/roze-orm").display()
+            ),
+        )?;
+        generate_model_project(
+            &fs::read_to_string(fixture.join("schema.ent"))?,
+            &out,
+            GenerateOptions::new(GenerateMode::Create, DependencySource::Path),
+            ModelFormat::Ent,
+            ModelOrm::RozeEnt,
+        )?;
+        assert!(!fs::read_to_string(out.join("Cargo.toml"))?.contains("sea-orm"));
+        let mut command = std::process::Command::new(env!("CARGO"));
+        command.env_remove("ENT_TEST_URL");
+        if let Some(url) = url {
+            command.env("ENT_TEST_URL", url);
+        }
+        let status = command
+            .args(["run", "--quiet", "--target-dir"])
+            .arg(&target)
+            .arg("--manifest-path")
+            .arg(out.join("Cargo.toml"))
+            .status()?;
+        anyhow::ensure!(status.success(), "generated service integration failed");
+        Ok(())
+    }
+
+    #[test]
+    fn default_sql_runtime_replaces_sea_orm_and_updates_stably() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("service");
+        fs::create_dir_all(out.join("src/svc"))?;
+        fs::write(out.join("src/svc/mod.rs"), "pub struct ServiceContext;\n")?;
+        fs::write(out.join("src/main.rs"), "fn main() {}\n")?;
+        fs::write(
+            out.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n[dependencies]\nsea-orm='1'\n",
+        )?;
+        let generate = |mode| {
+            let orm = resolve_model_orm(&out, mode, None, false)?;
+            assert_eq!(orm, ModelOrm::RozeEnt);
+            generate_model_project(
+                include_str!("../../../../example/user.sql"),
+                &out,
+                GenerateOptions::new(mode, DependencySource::Git),
+                ModelFormat::Sql,
+                orm,
+            )
+        };
+        generate(GenerateMode::Create)?;
+        let manifest = fs::read_to_string(out.join("Cargo.toml"))?;
+        assert!(manifest.contains("roze-ent ="));
+        assert!(!manifest.contains("sea-orm"));
+        let module = fs::read_to_string(out.join("src/model/user.rs"))?;
+        assert!(module.contains("impl Entity for Model"));
+        assert!(!module.contains("sea_orm"));
+        assert!(
+            fs::read_to_string(out.join("src/model/mod.rs"))?.contains("@roze-model-orm: roze-ent")
+        );
+        generate(GenerateMode::Update)?;
+        assert_eq!(manifest, fs::read_to_string(out.join("Cargo.toml"))?);
+        assert_eq!(module, fs::read_to_string(out.join("src/model/user.rs"))?);
+        Ok(())
+    }
+
+    #[test]
     fn crates_io_dependency_uses_roze_ent_version_requirement() {
         let dependencies = toml_edit::Table::new();
         let out = temp_model_output("rozectl-model-dependency-version");
@@ -752,7 +890,7 @@ model User {
             &out,
             GenerateOptions::new(GenerateMode::Create, DependencySource::Git),
             ModelFormat::Mongo,
-            ModelOrm::SeaOrm,
+            ModelOrm::RozeEnt,
         )
         .expect("generate Mongo model");
 
@@ -780,7 +918,7 @@ model User {
             &out,
             GenerateOptions::new(GenerateMode::Update, DependencySource::Git),
             ModelFormat::Mongo,
-            ModelOrm::SeaOrm,
+            ModelOrm::RozeEnt,
         )
         .expect("update Mongo model");
         assert_eq!(
@@ -855,7 +993,7 @@ model User {
             &out,
             GenerateOptions::new(GenerateMode::Create, DependencySource::Path),
             ModelFormat::Mongo,
-            ModelOrm::SeaOrm,
+            ModelOrm::RozeEnt,
         )
         .expect("generate Mongo model with local dependencies");
 

@@ -1,0 +1,415 @@
+pub type __NamePredicate = roze_ent::Predicate;
+use roze_ent::{Change, Comparison, Predicate};
+use std::sync::Arc;
+
+pub struct __NameQuery<'r, 'a> {
+    repo: &'r __NameRepository<'a>,
+    select: roze_ent::Select<Model>,
+    primary: bool,
+    page_request: Option<roze_orm::PageRequest>,
+    middleware: Vec<Arc<dyn roze_orm::OperationMiddleware<Self, Vec<Model>, anyhow::Error> + 'r>>,
+}
+
+struct ReadRows;
+impl<'r, 'a> roze_orm::Operation<__NameQuery<'r, 'a>, Vec<Model>, anyhow::Error> for ReadRows {
+    fn call<'f>(
+        &'f self,
+        q: __NameQuery<'r, 'a>,
+    ) -> roze_orm::OperationFuture<'f, Vec<Model>, anyhow::Error>
+    where
+        __NameQuery<'r, 'a>: 'f,
+        Vec<Model>: 'f,
+        anyhow::Error: 'f,
+    {
+        Box::pin(async move { Ok(q.select.all(q.db()?).await?) })
+    }
+}
+
+impl<'r, 'a> __NameQuery<'r, 'a> {
+    pub fn around(
+        mut self,
+        hook: impl roze_orm::OperationMiddleware<Self, Vec<Model>, anyhow::Error> + 'r,
+    ) -> Self {
+        self.middleware.push(Arc::new(hook));
+        self
+    }
+    pub fn mixin(self, m: impl roze_orm::OperationMixin<Self>) -> Self {
+        m.apply(self)
+    }
+    pub fn policy(
+        self,
+        rules: Vec<Arc<dyn roze_orm::Policy<Self, Error = anyhow::Error> + 'r>>,
+        deny: impl Fn() -> anyhow::Error + Send + Sync + 'r,
+    ) -> Self {
+        self.around(roze_orm::PolicyMiddleware::new(rules, deny))
+    }
+    pub fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+    fn db(&self) -> anyhow::Result<&dyn ConnectionTrait> {
+        if self.primary {
+            self.repo.write()
+        } else {
+            self.repo.read()
+        }
+    }
+    pub fn into_select(self) -> roze_ent::Select<Model> {
+        self.select
+    }
+    pub fn eq(self, column: &'static str, value: impl Into<Value>) -> roze_ent::Select<Model> {
+        self.select.eq(column, value)
+    }
+    pub fn where_(mut self, p: Predicate) -> Self {
+        self.select = self.select.where_(p);
+        self
+    }
+    pub fn where_all(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::All(p.into_iter().collect()))
+    }
+    pub fn where_any(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::Any(p.into_iter().collect()))
+    }
+    pub fn where_not(self, p: Predicate) -> Self {
+        self.where_(p.negate())
+    }
+    pub fn where_none(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::Any(p.into_iter().collect()).negate())
+    }
+    pub fn order_by(mut self, col: &'static str, desc: bool) -> Self {
+        self.select = self.select.order_by(col, desc);
+        self
+    }
+    pub fn limit(mut self, n: u64) -> Self {
+        self.select = self.select.limit(n);
+        self
+    }
+    pub fn offset(mut self, n: u64) -> Self {
+        self.select = self.select.offset(n);
+        self
+    }
+    pub fn paginate(mut self, page: u64, size: u64) -> Self {
+        let p = roze_orm::PageRequest::new(page, size);
+        self.page_request = Some(p);
+        self.select = self.select.page(p.offset(), p.page_size);
+        self
+    }
+    pub async fn page(mut self) -> anyhow::Result<roze_orm::Page<Model>> {
+        anyhow::ensure!(
+            self.middleware.is_empty(),
+            "row middleware requires a row query"
+        );
+        let request = self.page_request.take().unwrap_or_default();
+        let total = self.select.count(self.db()?).await?;
+        let items = self.select.page(request.offset(), request.page_size);
+        let db = if self.primary {
+            self.repo.write()?
+        } else {
+            self.repo.read()?
+        };
+        Ok(roze_orm::Page::new(items.all(db).await?, total, request))
+    }
+    pub async fn all(mut self) -> anyhow::Result<Vec<Model>> {
+        let chain = std::mem::take(&mut self.middleware);
+        roze_orm::execute_chain(&ReadRows, &chain, self).await
+    }
+    pub async fn first(self) -> anyhow::Result<Option<Model>> {
+        Ok(self.limit(1).all().await?.into_iter().next())
+    }
+    pub async fn only(self) -> anyhow::Result<Model> {
+        let mut rows = self.limit(2).all().await?;
+        anyhow::ensure!(rows.len() == 1, "expected exactly one row");
+        Ok(rows.remove(0))
+    }
+    pub async fn count(self) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.middleware.is_empty(),
+            "row middleware requires a row query"
+        );
+        Ok(self.select.count(self.db()?).await?)
+    }
+    pub async fn exists(self) -> anyhow::Result<bool> {
+        Ok(self.first().await?.is_some())
+    }
+    fn mutation(self) -> anyhow::Result<__NameUpdateMany<'r, 'a>> {
+        anyhow::ensure!(
+            self.middleware.is_empty(),
+            "row middleware cannot be used on writes"
+        );
+        Ok(self.repo.bulk(false, self.select))
+    }
+}
+
+pub trait __NameMutationHooks: Send + Sync {
+    fn update_many<'r, 'a>(&self, m: __NameUpdateMany<'r, 'a>) -> __NameUpdateMany<'r, 'a> {
+        m
+    }
+    fn delete_many<'r, 'a>(&self, m: __NameDeleteMany<'r, 'a>) -> __NameDeleteMany<'r, 'a> {
+        m
+    }
+    fn before_write(&self, _operation: &str, _rows: &[Model]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn after_write(&self, _operation: &str, _affected: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+pub type __NameDeleteMany<'r, 'a> = __NameUpdateMany<'r, 'a>;
+pub struct __NameUpdateMany<'r, 'a> {
+    repo: &'r __NameRepository<'a>,
+    select: roze_ent::Select<Model>,
+    changes: Vec<Change>,
+    delete: bool,
+    hooks: Vec<Arc<dyn roze_orm::OperationMiddleware<Self, u64, anyhow::Error> + 'r>>,
+}
+struct WriteRows;
+impl<'r, 'a> roze_orm::Operation<__NameUpdateMany<'r, 'a>, u64, anyhow::Error> for WriteRows {
+    fn call<'f>(
+        &'f self,
+        m: __NameUpdateMany<'r, 'a>,
+    ) -> roze_orm::OperationFuture<'f, u64, anyhow::Error>
+    where
+        __NameUpdateMany<'r, 'a>: 'f,
+        u64: 'f,
+        anyhow::Error: 'f,
+    {
+        Box::pin(async move {
+            let operation = if m.delete {
+                "delete_many"
+            } else {
+                "update_many"
+            };
+            let old = m.repo.snapshot(&m.select).await?;
+            m.repo.before(operation, &old)?;
+            let db = m.repo.write()?;
+            let n = if m.delete {
+                anyhow::ensure!(
+                    m.changes.is_empty(),
+                    "cannot delete with pending assignments"
+                );
+                m.select.delete_many(db).await?
+            } else {
+                m.select.update_many(db, &m.changes).await?
+            };
+            m.repo.invalidate(&old).await?;
+            if !m.delete && !old.is_empty() {
+                let fresh = m
+                    .repo
+                    .select()
+                    .where_(
+                        roze_ent::Relation::new(&old, Model::PRIMARY, Model::PRIMARY)?.predicate(),
+                    )
+                    .all(db)
+                    .await?;
+                m.repo.invalidate(&fresh).await?;
+            }
+            m.repo.after(operation, n)?;
+            Ok(n)
+        })
+    }
+}
+impl<'r, 'a> __NameUpdateMany<'r, 'a> {
+    pub fn around(
+        mut self,
+        h: impl roze_orm::OperationMiddleware<Self, u64, anyhow::Error> + 'r,
+    ) -> Self {
+        self.hooks.push(Arc::new(h));
+        self
+    }
+    pub fn policy(
+        self,
+        rules: Vec<Arc<dyn roze_orm::Policy<Self, Error = anyhow::Error> + 'r>>,
+        deny: impl Fn() -> anyhow::Error + Send + Sync + 'r,
+    ) -> Self {
+        self.around(roze_orm::PolicyMiddleware::new(rules, deny))
+    }
+    pub fn mixin(self, m: impl roze_orm::OperationMixin<Self>) -> Self {
+        m.apply(self)
+    }
+    pub fn where_(mut self, p: Predicate) -> Self {
+        self.select = self.select.where_(p);
+        self
+    }
+    pub fn where_all(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::All(p.into_iter().collect()))
+    }
+    pub fn where_any(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::Any(p.into_iter().collect()))
+    }
+    pub fn where_not(self, p: Predicate) -> Self {
+        self.where_(p.negate())
+    }
+    pub fn where_none(self, p: impl IntoIterator<Item = Predicate>) -> Self {
+        self.where_(Predicate::Any(p.into_iter().collect()).negate())
+    }
+    fn set(mut self, c: Change) -> Self {
+        self.changes.retain(|v| v.column() != c.column());
+        self.changes.push(c);
+        self
+    }
+    async fn atomic(self, c: Change) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.changes.is_empty() && !self.delete,
+            "cannot mix assignments or deletes with arithmetic"
+        );
+        self.set(c).save().await
+    }
+    pub async fn save(mut self) -> anyhow::Result<u64> {
+        let hooks = std::mem::take(&mut self.hooks);
+        roze_orm::execute_chain(&WriteRows, &hooks, self).await
+    }
+    pub async fn exec(self) -> anyhow::Result<u64> {
+        self.save().await
+    }
+}
+
+impl<'a> __NameRepository<'a> {
+    pub fn with_mutation_hooks(mut self, h: &'a dyn __NameMutationHooks) -> Self {
+        self.hooks.push(h);
+        self
+    }
+    fn before(&self, operation: &str, rows: &[Model]) -> anyhow::Result<()> {
+        for h in &self.hooks {
+            h.before_write(operation, rows)?
+        }
+        Ok(())
+    }
+    fn after(&self, operation: &str, affected: u64) -> anyhow::Result<()> {
+        for h in self.hooks.iter().rev() {
+            h.after_write(operation, affected)?
+        }
+        Ok(())
+    }
+    pub fn query(&self) -> __NameQuery<'_, 'a> {
+        __NameQuery {
+            repo: self,
+            select: self.select(),
+            primary: false,
+            page_request: None,
+            middleware: Vec::new(),
+        }
+    }
+    fn bulk(&self, delete: bool, select: roze_ent::Select<Model>) -> __NameUpdateMany<'_, 'a> {
+        let mut m = __NameUpdateMany {
+            repo: self,
+            delete,
+            select,
+            changes: Vec::new(),
+            hooks: Vec::new(),
+        };
+        for h in &self.hooks {
+            m = if delete {
+                h.delete_many(m)
+            } else {
+                h.update_many(m)
+            }
+        }
+        m
+    }
+    pub fn update_many(&self) -> __NameUpdateMany<'_, 'a> {
+        self.bulk(false, self.select())
+    }
+    pub fn delete_where(&self) -> __NameDeleteMany<'_, 'a> {
+        self.delete_many()
+    }
+    pub fn update_where(&self) -> __NameUpdateMany<'_, 'a> {
+        self.update_many()
+    }
+    pub fn delete_many(&self) -> __NameDeleteMany<'_, 'a> {
+        self.bulk(true, self.select())
+    }
+    pub async fn list(&self) -> anyhow::Result<Vec<Model>> {
+        self.query().all().await
+    }
+    pub async fn count(&self) -> anyhow::Result<u64> {
+        self.query().count().await
+    }
+    async fn snapshot(&self, select: &roze_ent::Select<Model>) -> anyhow::Result<Vec<Model>> {
+        if self.caching() {
+            Ok(select.all(self.write()?).await?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    async fn persist(&self, rows: &[Model], op: &str) -> anyhow::Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        for row in rows {
+            self.check_tenant(row)?
+        }
+        self.before(op, rows)?;
+        let db = self.write()?;
+        let old =
+            if self.caching() && matches!(op, "update" | "upsert" | "upsert_many") {
+                self.snapshot(&self.select().where_(
+                    roze_ent::Relation::new(rows, Model::PRIMARY, Model::PRIMARY)?.predicate(),
+                ))
+                .await?
+            } else {
+                Vec::new()
+            };
+        let n = match op {
+            "update" => roze_ent::update(db, &rows[0]).await?,
+            "upsert" | "upsert_many" => roze_ent::upsert_many(db, rows).await?,
+            _ => roze_ent::insert_many(db, rows).await?,
+        };
+        self.invalidate(&old).await?;
+        self.invalidate(rows).await?;
+        self.after(op, n)?;
+        Ok(n)
+    }
+    pub(super) async fn insert_edge(
+        &self,
+        columns: &'static [&'static str],
+        values: Vec<Value>,
+    ) -> anyhow::Result<Model> {
+        let mut cols = columns.to_vec();
+        let mut args = values.clone();
+        if let Some(c) = Model::TENANT {
+            let tenant = self
+                .tenant
+                .clone()
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| anyhow::anyhow!("tenant scope required"))?;
+            if let Some(i) = cols.iter().position(|&name| name == c) {
+                anyhow::ensure!(args[i] == tenant, "tenant mismatch")
+            } else {
+                cols.push(c);
+                args.push(tenant)
+            }
+        }
+        self.before("insert_edge", &[])?;
+        let db = self.write()?;
+        let n = roze_ent::insert_columns::<Model>(db, &cols, args).await?;
+        let row = self
+            .select()
+            .where_(Predicate::Keys(columns, vec![values]))
+            .one(db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("inserted relation not found"))?;
+        self.invalidate(std::slice::from_ref(&row)).await?;
+        self.after("insert_edge", n)?;
+        Ok(row)
+    }
+    pub async fn insert(&self, row: Model) -> anyhow::Result<Model> {
+        self.persist(std::slice::from_ref(&row), "insert").await?;
+        Ok(row)
+    }
+    pub async fn update(&self, row: Model) -> anyhow::Result<Model> {
+        self.persist(std::slice::from_ref(&row), "update").await?;
+        Ok(row)
+    }
+    pub async fn upsert(&self, row: Model) -> anyhow::Result<Model> {
+        self.persist(std::slice::from_ref(&row), "upsert").await?;
+        Ok(row)
+    }
+    pub async fn insert_many(&self, rows: Vec<Model>) -> anyhow::Result<()> {
+        self.persist(&rows, "insert_many").await?;
+        Ok(())
+    }
+    pub async fn upsert_many(&self, rows: Vec<Model>) -> anyhow::Result<u64> {
+        self.persist(&rows, "upsert_many").await
+    }
+}

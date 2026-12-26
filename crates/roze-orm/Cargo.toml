@@ -6,12 +6,12 @@ version.workspace = true
 
 [features]
 default = ["mysql", "postgres", "sqlite"]
-mysql = ["sea-orm/sqlx-mysql"]
-postgres = ["sea-orm/sqlx-postgres"]
-sqlite = ["sea-orm/sqlx-sqlite"]
+mysql = ["roze-ent/mysql"]
+postgres = ["roze-ent/postgres"]
+sqlite = ["roze-ent/sqlite"]
 
 [dependencies]
-sea-orm.workspace = true
+roze-ent.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

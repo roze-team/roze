@@ -6,9 +6,9 @@ version.workspace = true
 
 [features]
 default = ["mysql", "postgres", "sqlite"]
-mysql = ["sea-orm/sqlx-mysql"]
-postgres = ["sea-orm/sqlx-postgres"]
-sqlite = ["sea-orm/sqlx-sqlite"]
+mysql = ["roze-ent/mysql"]
+postgres = ["roze-ent/postgres"]
+sqlite = ["roze-ent/sqlite"]
 
 [dependencies]
 roze-context = { path = "../roze-context" }
@@ -16,7 +16,7 @@ anyhow.workspace = true
 log.workspace = true
 roze-config = { path = "../roze-config" }
 roze-metrics = { path = "../roze-metrics" }
-sea-orm.workspace = true
+roze-ent.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

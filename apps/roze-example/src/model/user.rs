@@ -1,26 +1,40 @@
 #![allow(dead_code, unused_imports)]
 
-use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DeleteResult, EntityTrait, IntoActiveModel};
+use roze_ent::{DatabaseConnection, Entity};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use crate::svc::ServiceContext;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, DeriveEntityModel)]
-#[sea_orm(table_name = "users")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
-    #[sea_orm(primary_key)]
     pub id: i64,
     pub username: String,
     pub password: String,
     pub created_at: i64,
 }
 
-#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
-
-impl ActiveModelBehavior for ActiveModel {}
+impl Entity for Model {
+    const TABLE: &'static str = "users";
+    const COLUMNS: &'static [&'static str] = &["id", "username", "password", "created_at"];
+    const PRIMARY: &'static [&'static str] = &["id"];
+    fn values(&self) -> Vec<roze_ent::Value> {
+        vec![
+            self.id.into(),
+            self.username.clone().into(),
+            self.password.clone().into(),
+            self.created_at.into(),
+        ]
+    }
+    fn decode(row: &roze_ent::QueryResult) -> Result<Self, roze_ent::DbErr> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            username: row.try_get("username")?,
+            password: row.try_get("password")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+}
 
 pub struct UserRepository<'a> {
     ctx: &'a ServiceContext,
@@ -45,38 +59,36 @@ impl<'a> UserRepository<'a> {
 
     pub async fn find_by_id(&self, id: i64) -> anyhow::Result<Option<Model>> {
         let db = self.read_db()?;
-        Ok(Entity::find_by_id(id).one(db).await?)
+        Ok(Model::select().eq("id", id).one(db).await?)
     }
 
     pub async fn find_by_id_primary(&self, id: i64) -> anyhow::Result<Option<Model>> {
         let db = self.write_db()?;
-        Ok(Entity::find_by_id(id).one(db).await?)
+        Ok(Model::select().eq("id", id).one(db).await?)
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Model>> {
         let db = self.read_db()?;
-        Ok(Entity::find().all(db).await?)
+        Ok(Model::select().all(db).await?)
     }
 
     pub async fn insert(&self, model: Model) -> anyhow::Result<Model> {
         let db = self.write_db()?;
-        let active: ActiveModel = model.into_active_model();
-        let inserted = active.insert(db).await?;
-        self.invalidate_cache(inserted.id).await?;
-        Ok(inserted)
+        roze_ent::insert(db, &model).await?;
+        self.invalidate_cache(model.id).await?;
+        Ok(model)
     }
 
     pub async fn update(&self, model: Model) -> anyhow::Result<Model> {
         let db = self.write_db()?;
-        let active: ActiveModel = model.into_active_model();
-        let updated = active.update(db).await?;
-        self.invalidate_cache(updated.id).await?;
-        Ok(updated)
+        roze_ent::update(db, &model).await?;
+        self.invalidate_cache(model.id).await?;
+        Ok(model)
     }
 
-    pub async fn delete_by_id(&self, id: i64) -> anyhow::Result<DeleteResult> {
+    pub async fn delete_by_id(&self, id: i64) -> anyhow::Result<u64> {
         let db = self.write_db()?;
-        let result = Entity::delete_by_id(id).exec(db).await?;
+        let result = Model::select().eq("id", id).delete(db).await?;
         self.invalidate_cache(id).await?;
         Ok(result)
     }

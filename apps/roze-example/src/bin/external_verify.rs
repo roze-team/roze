@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use roze_ent::{ConnectionTrait, DbBackend as DatabaseBackend};
 use serde_json::json;
 
 fn env_or(key: &str, default: &str) -> String {
@@ -25,8 +25,11 @@ fn database_config(url: String) -> roze_db::DatabaseConfig {
 
 async fn verify_sql(label: &str, backend: DatabaseBackend, url: String) -> anyhow::Result<()> {
     let db = roze_db::connect(&database_config(url)).await?;
-    db.query_one(Statement::from_string(backend, "SELECT 1".to_string()))
-        .await?;
+    anyhow::ensure!(
+        db.get_database_backend() == backend,
+        "unexpected database backend"
+    );
+    db.execute_unprepared("SELECT 1").await?;
     println!("{label} PASS");
     Ok(())
 }

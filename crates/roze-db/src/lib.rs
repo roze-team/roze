@@ -13,10 +13,8 @@ pub use roze_config::{
     DatabaseConfig, DatabaseMode, DatabaseReadPolicy, DatabaseRouting, DatabaseShardConfig,
     DatabaseTopologyConfig,
 };
-pub use sea_orm::DatabaseConnection;
-use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DbErr, TransactionError, TransactionTrait,
-};
+use roze_ent::PoolOptions;
+pub use roze_ent::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr};
 
 /// Stops waiting when the request ends. This does not guarantee server-side cancellation.
 pub async fn query_with_context<T>(
@@ -43,21 +41,18 @@ pub async fn connect(config: &DatabaseConfig) -> Result<DatabaseConnection, DbEr
 }
 
 async fn connect_url(config: &DatabaseConfig, url: &str) -> Result<DatabaseConnection, DbErr> {
-    let mut options = ConnectOptions::new(url.to_string());
-    options
-        .max_connections(config.max_connections)
-        .min_connections(config.min_connections)
-        .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
-        .acquire_timeout(Duration::from_secs(config.connect_timeout_secs))
-        .idle_timeout(Duration::from_secs(config.idle_timeout_secs))
-        .sqlx_logging(config.sqlx_logging)
-        .sqlx_logging_level(log::LevelFilter::Debug)
-        .sqlx_slow_statements_logging_settings(
-            log::LevelFilter::Warn,
-            Duration::from_millis(config.slow_query_threshold_ms.max(1)),
-        );
-
-    Database::connect(options).await
+    DatabaseConnection::connect(
+        url,
+        PoolOptions {
+            min: config.min_connections,
+            max: config.max_connections,
+            timeout: Duration::from_secs(config.connect_timeout_secs),
+            idle: Duration::from_secs(config.idle_timeout_secs),
+            logging: config.sqlx_logging,
+            slow: Duration::from_millis(config.slow_query_threshold_ms.max(1)),
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Debug)]
@@ -321,16 +316,13 @@ impl ShardedDatabase {
                 })
             })
             .await
-            .map_err(|error: TransactionError<DbErr>| match error {
-                TransactionError::Connection(error) | TransactionError::Transaction(error) => error,
-            })
     }
 }
 
 pub struct ShardTransaction<'transaction> {
     router: ShardRouter,
     shard_id: ShardId,
-    transaction: &'transaction sea_orm::DatabaseTransaction,
+    transaction: &'transaction DatabaseTransaction,
 }
 
 impl<'transaction> ShardTransaction<'transaction> {
@@ -338,7 +330,7 @@ impl<'transaction> ShardTransaction<'transaction> {
         &self.shard_id
     }
 
-    pub fn connection(&self) -> &sea_orm::DatabaseTransaction {
+    pub fn connection(&self) -> &DatabaseTransaction {
         self.transaction
     }
 
@@ -509,15 +501,11 @@ pub async fn connect_optional(
 
 pub async fn transaction<F, Fut, T>(db: &DatabaseConnection, func: F) -> Result<T, DbErr>
 where
-    F: for<'c> FnOnce(&'c sea_orm::DatabaseTransaction) -> Fut + Send,
+    F: for<'c> FnOnce(&'c DatabaseTransaction) -> Fut + Send,
     Fut: std::future::Future<Output = Result<T, DbErr>> + Send + 'static,
     T: Send,
 {
-    db.transaction(move |txn| Box::pin(func(txn)))
-        .await
-        .map_err(|err: TransactionError<DbErr>| match err {
-            TransactionError::Connection(err) | TransactionError::Transaction(err) => err,
-        })
+    db.transaction(move |txn| Box::pin(func(txn))).await
 }
 
 fn random_index(len: usize) -> usize {

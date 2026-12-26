@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::config::Config;
-use sea_orm::DatabaseConnection;
+use roze_db::DatabaseConnection;
 
 #[derive(Clone, Debug)]
 pub struct ServiceContext {
