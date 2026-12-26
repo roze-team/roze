@@ -28,12 +28,23 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
     ctx.db
         .execute_unprepared("INSERT INTO ent_test_users VALUES(77,'fault',1)")
         .await?;
-    assert_eq!(users.find_by_id(77).await?.unwrap().score, Some(1));
-    assert!(users.find_by_id(78).await?.is_none());
     let row = roze_cache::model_cache_key("ent_test_users", "id", 77);
     let missing = roze_cache::model_cache_key("ent_test_users", "id", 78);
-    for k in [&row, &missing] {
-        assert!(cache.get_json::<serde_json::Value>(k).await?.is_some());
+    // A slow Redis lookup deliberately bypasses cache. Establish the
+    // precondition before announcing readiness to the fault controller.
+    for attempt in 0..10 {
+        assert_eq!(users.find_by_id(77).await?.unwrap().score, Some(1));
+        assert!(users.find_by_id(78).await?.is_none());
+        if cache.get_json::<serde_json::Value>(&row).await?.is_some()
+            && cache
+                .get_json::<serde_json::Value>(&missing)
+                .await?
+                .is_some()
+        {
+            break;
+        }
+        anyhow::ensure!(attempt < 9, "could not prewarm fault fixture");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     match mode {
         "promote" => {

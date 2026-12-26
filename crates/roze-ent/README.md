@@ -160,8 +160,12 @@ Use a distinct namespace per independent database. One reader reserves a
 without extending its TTL. Peers retry after 1 and 2 ms before falling back
 to SQL. A pending plan blocks refresh for at most 10 ms per check.
 
-Before commit the generated writer takes the same SQL gate and converts
-it to an outbox event while revoking the permit in parallel. Permit I/O
+Before commit the generated writer takes the same SQL gate and writes
+the outbox event while revoking the permit in parallel. MySQL retains one
+lock row per namespace under a reserved `!` scope to avoid InnoDB gap-lock
+deadlocks. These rows are outside delivery queues and survive rollback of
+subsequent transactions. Count only hexadecimal scopes when monitoring
+backlog. PostgreSQL and SQLite convert a transient gate into the event. Permit I/O
 has a 50 ms timeout. If deletion is unconfirmed the writer waits out the
 200 ms lifetime under the gate. Direct outbox users must also revoke under
 the gate before committing. This requires working expiration and a single

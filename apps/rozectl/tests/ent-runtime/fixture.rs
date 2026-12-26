@@ -644,6 +644,32 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
         fence.await?;
     }
     tx.rollback().await?;
+    // Exercise competing insert intentions after refresh rollback. InnoDB
+    // can deadlock even with an upsert when the key keeps moving.
+    let mut contenders = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let db = db.clone();
+        let queue = queue.clone();
+        contenders.spawn(async move {
+            for _ in 0..16 {
+                if i % 2 == 0 {
+                    drop(queue.read_guard(&db).await?);
+                } else {
+                    let tx = db.begin().await?;
+                    let receipt = queue
+                        .enqueue_for_commit(&tx, ["bench:gate"].into_iter(), async {})
+                        .await?;
+                    tx.commit().await?;
+                    queue.acknowledge(&db, &receipt).await?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+    while let Some(result) = contenders.join_next().await {
+        result??;
+    }
+    assert!(!queue.pending(&db).await?);
     println!("SQL permit interlock passed");
     let key = "model:bench:hot";
     cache

@@ -78,15 +78,29 @@ impl CacheOutbox {
         Ok(self.probe(db).await?)
     }
 
-    /// A transient unique row serializes grant refresh with the final
-    /// commit phase. It never becomes visible outside this transaction.
+    // InnoDB waiters can deadlock on insert intentions when a transient
+    // gate is rolled back or its primary key changes. Keep one stable row.
+    // Real scopes are hex. Put the overflow nibble in event_id so even a
+    // 256-byte namespace has a unique lock outside every delivery queue.
+    fn mysql_lock_key(&self) -> (String, String) {
+        let (scope, tail) = self.scope.split_at(self.scope.len().min(511));
+        (format!("!{scope}"), format!("gate{tail}"))
+    }
+
+    async fn mysql_gate(&self, db: &dyn ConnectionTrait) -> Result<()> {
+        let (scope, key) = self.mysql_lock_key();
+        let sql = "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,?,'[]') ON DUPLICATE KEY UPDATE payload='[]'";
+        db.execute(delivery::stmt(db, sql, vec![scope.into(), key.into()]))
+            .await?;
+        Ok(())
+    }
+
     async fn gate(&self, tx: &DatabaseTransaction) -> Result<()> {
-        // Plain INSERT takes shared duplicate-key locks in InnoDB. Two
-        // waiters can deadlock upgrading those locks after the owner exits.
-        let sql=match tx.get_database_backend(){
-            DbBackend::MySql=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]') ON DUPLICATE KEY UPDATE payload='[]'",
-            _=>"INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]')",
-        };
+        if tx.get_database_backend() == DbBackend::MySql {
+            return self.mysql_gate(tx).await;
+        }
+        let sql =
+            "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]')";
         tx.execute(self.query(tx, sql, vec![])).await?;
         Ok(())
     }
@@ -95,6 +109,11 @@ impl CacheOutbox {
     pub async fn read_guard(&self, db: &DatabaseConnection) -> Result<Option<DatabaseTransaction>> {
         if self.pending(db).await? {
             return Ok(None);
+        }
+        // Refresh guards are rolled back on drop. Seed before taking the
+        // transactional lock so even the first refresh leaves a stable row.
+        if db.get_database_backend() == DbBackend::MySql {
+            self.mysql_gate(db).await?;
         }
         let tx = db.begin().await?;
         self.gate(&tx).await?;
@@ -108,10 +127,13 @@ impl CacheOutbox {
         }
     }
 
-    /// Acquire before revoking Redis. Delete within the transaction so
+    /// Acquire before revoking Redis. Transient gates are deleted so
     /// competing inserts wait for commit or rollback on all three backends.
     pub async fn fence_commit(&self, tx: &DatabaseTransaction) -> Result<()> {
         self.gate(tx).await?;
+        if tx.get_database_backend() == DbBackend::MySql {
+            return Ok(());
+        }
         tx.execute(self.query(
             tx,
             "DELETE FROM roze_cache_outbox WHERE cache_scope=? AND event_id='gate'",
@@ -121,14 +143,18 @@ impl CacheOutbox {
         Ok(())
     }
 
-    /// Turn the locked gate into the durable event in one UPDATE. The old
-    /// primary key remains locked until commit, including during revocation.
+    /// Keep the gate locked until commit, including during revocation.
     pub async fn enqueue_for_commit<'a>(
         &self,
         tx: &DatabaseTransaction,
         keys: impl Iterator<Item = &'a str> + Send,
         revoke: impl Future<Output = ()> + Send,
     ) -> Result<CacheReceipt> {
+        if tx.get_database_backend() == DbBackend::MySql {
+            self.mysql_gate(tx).await?;
+            let (receipt, ()) = tokio::join!(self.enqueue(tx, keys), revoke);
+            return receipt;
+        }
         let id = Uuid::now_v7().to_string();
         let payload = serde_json::to_string(&keys.collect::<Vec<_>>())?;
         self.gate(tx).await?;
@@ -186,6 +212,17 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use crate::PoolOptions;
+
+    #[test]
+    fn mysql_lock_key_is_disjoint_and_preserves_full_length_scopes() {
+        let a = CacheOutbox::new(&"a".repeat(256)).mysql_lock_key();
+        let b = CacheOutbox::new(&format!("{}b", "a".repeat(255))).mysql_lock_key();
+        assert_eq!(a.0.len(), 512);
+        assert!(a.0.starts_with('!'));
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        assert_ne!(a, CacheOutbox::new(&"a".repeat(255)).mysql_lock_key());
+    }
 
     #[tokio::test]
     async fn commit_gate_becomes_exactly_one_recoverable_event() -> Result<()> {
