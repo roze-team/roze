@@ -113,8 +113,9 @@ as you would for application data.
 
 1. Provision [MySQL](migrations/cache_outbox.mysql.sql) or
    [PostgreSQL and SQLite](migrations/cache_outbox.sql) on each primary.
-   Without pre-provisioning, first use creates the table outside the business
-   transaction. A pre-provisioned runtime needs SELECT, INSERT and DELETE.
+   For existing three-column tables apply the [queue upgrade](migrations/cache_outbox.upgrade.sql) once. For fresh tables also create the [due index](migrations/cache_outbox.index.sql).
+   Without pre-provisioning, first use creates or upgrades the table outside the business
+   transaction. A pre-provisioned runtime needs SELECT, INSERT, UPDATE and DELETE.
    Use a distinct, stable Redis namespace per physical cache sharing a database
    (at most 256 UTF-8 bytes including the separator).
 2. Start recovery on **each primary** when constructing the service. Retain
@@ -131,20 +132,49 @@ The business transaction appends an immutable deletion plan before commit.
 Rollback discards both. After commit the client tries deletion and acknowledgement
 up to three times with a two-second timeout per attempt. An error downcastable to
 `roze_cache::PostCommitInvalidationError` means SQL already committed. Never
-repeat the mutation. Recovery runs immediately at startup and polls every
-two seconds, processing up to 32 plans per page. Call
-`ctx.model().recover_cache().await?` for a manual page on a direct primary.
-Deletion is idempotent. Concurrent workers and interrupted acknowledgements
-can repeat a deletion. A receipt only removes its own event.
+repeat the mutation. Recovery runs immediately at startup. Idle polls back off from 250 ms
+to two seconds. Each worker reads up to 32 due IDs and claims up to four
+deliveries concurrently. Claims expire after 30 seconds and renew between
+chunks of 128 keys. A failed delivery keeps its payload and backs off from
+250 ms to 60 seconds. Other deliveries continue. Keep database clients'
+clocks synchronized. The lease owner alone can record retry or completion.
+As with any at-least-once queue, a crash after DEL can repeat a deletion.
 
-Every generated cache lookup checks the primary for outstanding work with
-one indexed probe. While a plan is pending, reads in that namespace use the
-primary and skip fills. Monitor the table for persistent backlog. Keep the
-old workers and database table until all plans are acknowledged on rollback.
+Call `ctx.model().recover_cache().await?` to retry one page immediately on
+the direct primary. This skips scheduled delays but respects active claims.
+Monitor outstanding plans, attempts and available_at (Unix milliseconds).
+Keep the old workers and database table until plans are acknowledged on rollback.
+
+### Model read permits
+
+A warm hit needs a Redis permit GET and a payload GET. The one-second permit
+is shared by clients of one primary and cache namespace. Use a distinct
+namespace per independent database. A refresh reserves a nonce, verifies the
+outbox under a SQL gate and promotes that nonce without extending its expiry.
+A missing permit, refresh contention or a pending event can send a read to
+the primary. Contending readers wait briefly and recheck Redis. No local
+cached success survives a writer's revocation.
+
+After enqueue, the generated writer takes the same gate and revokes the permit
+**before** committing. The gate serializes this short commit phase per scope.
+If Redis cannot confirm deletion the writer holds the gate for a full permit
+lifetime before committing. This trades write latency during outages for safe
+reads. Direct users of CacheOutbox must follow the same fence and revoke
+sequence. The protocol assumes Redis primary reads, working key expiration
+and no rollback of acknowledged writes. After a cache restore or failover
+that can lose writes, bypass cache and rotate the epoch before resuming.
+Permit operations require PTTL in addition to the existing Redis ACLs.
+
+Set `ROZECTL_ENT_BENCH=1` on a live generated-service test with a dedicated
+database and Redis. The benchmark compares 4,000 hot reads at concurrency
+eight with and without per-read SQL checks, reports throughput, P95,
+renewal checks and fallback queries, then drains 256 plans with two consumers.
+A check counts a guard acquisition, which can issue multiple SQL statements.
+The benchmark also exercises the gate in both directions.
 
 ### Mixed versions
 
-Payload-only DEL from an older binary cannot fence a newer fill. Older
+Previous generators cannot revoke read permits. Enable mixed mode on upgraded instances before serving traffic alongside any older writer. Payload-only DEL from an older binary cannot fence a newer fill. Older
 binaries also cannot see SQL invalidation plans. For strict consistency route
 cache-sensitive traffic to upgraded instances or disable legacy caches.
 Use the following sequence on upgraded instances sharing the same namespace.

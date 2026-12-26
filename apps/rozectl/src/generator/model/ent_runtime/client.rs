@@ -37,6 +37,8 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
             let delivery=match outbox {
                 Some((cache,queue)) if !plan.is_empty()=>{
                     let receipt=queue.enqueue(&tx,plan.keys()).await?;
+                    queue.fence_commit(&tx).await?;
+                    cache.revoke_model_cache().await;
                     Some((cache,queue,receipt))
                 }
                 _=>None,

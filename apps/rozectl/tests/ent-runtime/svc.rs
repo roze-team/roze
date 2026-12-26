@@ -24,6 +24,21 @@ pub struct TestCache {
     pub removed: Mutex<Vec<String>>,
 }
 impl TestCache {
+    pub async fn model_cache_ready<F, Fut, G>(&self, check: F) -> anyhow::Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<G>>>,
+    {
+        match &self.live {
+            Some(redis) => redis.model_cache_ready(check).await,
+            None => Ok(check().await?.is_some()),
+        }
+    }
+    pub async fn revoke_model_cache(&self) {
+        if let Some(redis) = &self.live {
+            redis.revoke_model_cache().await
+        }
+    }
     pub fn key(&self, key: &str) -> String {
         self.live
             .as_ref()
@@ -224,6 +239,7 @@ impl TestCache {
                     p.key(k.to_string())
                 });
             cache.invalidate(&plan).await?;
+            cache.revoke_model_cache().await;
             assert!(self.snapshot().await?.is_empty());
         }
         Ok(())

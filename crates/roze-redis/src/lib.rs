@@ -345,6 +345,32 @@ impl NamespacedRedisClient {
             .await?)
     }
 
+    /// Promote an expiring reservation without extending its deadline.
+    pub async fn promote_json_if_equal(
+        &self,
+        key: &str,
+        expected: &str,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        const PROMOTE: &str = r#"
+            if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+            local ttl = redis.call('PTTL',KEYS[1])
+            if ttl <= 0 then return 0 end
+            redis.call('SET',KEYS[1],ARGV[2],'PX',ttl)
+            return 1
+        "#;
+        Ok(self
+            .query(
+                redis::cmd("EVAL")
+                    .arg(PROMOTE)
+                    .arg(1)
+                    .arg(self.key(key))
+                    .arg(serde_json::to_vec(expected)?)
+                    .arg(serde_json::to_vec(value)?),
+            )
+            .await?)
+    }
+
     pub async fn del(&self, key: &str) -> anyhow::Result<()> {
         let _: () = self.query(redis::cmd("DEL").arg(self.key(key))).await?;
         Ok(())

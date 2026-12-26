@@ -1,5 +1,6 @@
 //! A transactional log of idempotent cache deletes, scoped by Redis namespace.
-//! No DB lock is held during Redis I/O. Concurrent drains may repeat a delete.
+//! Delivery leases are persisted without holding SQL locks across Redis deletes.
+mod delivery;
 use crate::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, Statement,
 };
@@ -28,26 +29,17 @@ impl CacheOutbox {
     }
 
     fn query(&self, db: &dyn ConnectionTrait, sql: &str, extra: Vec<String>) -> Statement {
-        let backend = db.get_database_backend();
-        let mut sql = sql.to_owned();
-        if backend == DbBackend::Postgres {
-            for n in 1..=1 + extra.len() {
-                sql = sql.replacen('?', &format!("${n}"), 1);
-            }
-        }
-        Statement::from_sql_and_values(
-            backend,
-            sql,
-            std::iter::once(self.scope.clone())
-                .chain(extra)
-                .map(Into::into),
-        )
+        let args = std::iter::once(self.scope.clone())
+            .chain(extra)
+            .map(Into::into)
+            .collect();
+        delivery::stmt(db, sql, args)
     }
 
     async fn probe(&self, db: &DatabaseConnection) -> Result<bool, DbErr> {
         let stmt = self.query(
             db,
-            "SELECT event_id FROM roze_cache_outbox WHERE cache_scope=? LIMIT 1",
+            "SELECT event_id,available_at FROM roze_cache_outbox WHERE cache_scope=? LIMIT 1",
             vec![],
         );
         Ok(db.query_one(stmt).await?.is_some())
@@ -63,6 +55,13 @@ impl CacheOutbox {
                 if matches!(e.code().as_deref(), Some("42P01" | "1146" | "42S02"))
                     || (db.get_database_backend() == DbBackend::Sqlite
                         && e.message().contains("no such table: roze_cache_outbox")) => {}
+            Err(DbErr::Sql(sqlx::Error::Database(e)))
+                if matches!(e.code().as_deref(), Some("42703" | "42S22" | "1054"))
+                    || e.message().contains("no such column: available_at") =>
+            {
+                self.upgrade(db).await?;
+                return Ok(self.probe(db).await?);
+            }
             Err(e) => return Err(e.into()),
         }
         let ddl = match db.get_database_backend() {
@@ -75,7 +74,50 @@ impl CacheOutbox {
                 return Err(e.into());
             }
         }
+        self.index(db).await?;
         Ok(self.probe(db).await?)
+    }
+
+    /// A transient unique row serializes grant refresh with the final
+    /// commit phase. It never becomes visible outside this transaction.
+    async fn gate(&self, tx: &DatabaseTransaction) -> Result<()> {
+        tx.execute(self.query(
+            tx,
+            "INSERT INTO roze_cache_outbox(cache_scope,event_id,payload) VALUES (?,'gate','[]')",
+            vec![],
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// The caller must retain the returned transaction until publication.
+    pub async fn read_guard(&self, db: &DatabaseConnection) -> Result<Option<DatabaseTransaction>> {
+        if self.pending(db).await? {
+            return Ok(None);
+        }
+        let tx = db.begin().await?;
+        self.gate(&tx).await?;
+        let query=self.query(&tx,"SELECT event_id FROM roze_cache_outbox WHERE cache_scope=? AND event_id<>'gate' LIMIT 1",vec![]);
+        let pending = tx.query_one(query).await?.is_some();
+        if pending {
+            tx.rollback().await?;
+            Ok(None)
+        } else {
+            Ok(Some(tx))
+        }
+    }
+
+    /// Acquire before revoking Redis. Delete within the transaction so
+    /// competing inserts wait for commit or rollback on all three backends.
+    pub async fn fence_commit(&self, tx: &DatabaseTransaction) -> Result<()> {
+        self.gate(tx).await?;
+        tx.execute(self.query(
+            tx,
+            "DELETE FROM roze_cache_outbox WHERE cache_scope=? AND event_id='gate'",
+            vec![],
+        ))
+        .await?;
+        Ok(())
     }
 
     pub async fn enqueue<'a>(
@@ -85,10 +127,10 @@ impl CacheOutbox {
     ) -> Result<CacheReceipt> {
         let id = Uuid::now_v7().to_string();
         let payload = serde_json::to_string(&keys.collect::<Vec<_>>())?;
-        let stmt = self.query(
+        let stmt = delivery::stmt(
             tx,
-            "INSERT INTO roze_cache_outbox (cache_scope,event_id,payload) VALUES (?,?,?)",
-            vec![id.clone(), payload],
+            "INSERT INTO roze_cache_outbox (cache_scope,event_id,payload,available_at) VALUES (?,?,?,?)",
+            vec![self.scope.clone().into(),id.clone().into(),payload.into(),delivery::now_ms().into()],
         );
         tx.execute(stmt).await?;
         Ok(CacheReceipt(id))
@@ -102,57 +144,6 @@ impl CacheOutbox {
         );
         db.execute(stmt).await?;
         Ok(())
-    }
-
-    /// Replay a bounded page. A crash after DEL but before acknowledgement is safe.
-    pub async fn replay<F, Fut>(&self, db: &DatabaseConnection, mut invalidate: F) -> Result<usize>
-    where
-        F: FnMut(Vec<String>) -> Fut,
-        Fut: Future<Output = Result<()>>,
-    {
-        let stmt = self.query(
-            db,
-            "SELECT event_id,payload FROM roze_cache_outbox WHERE cache_scope=? ORDER BY event_id LIMIT 32",
-            vec![],
-        );
-        let mut count = 0;
-        for row in db.query_all(stmt).await? {
-            let receipt = CacheReceipt(row.try_get("event_id")?);
-            let keys: Vec<String> = serde_json::from_str(&row.try_get::<String>("payload")?)?;
-            for chunk in keys.chunks(128) {
-                tokio::time::timeout(Duration::from_secs(5), invalidate(chunk.to_vec())).await??;
-            }
-            self.acknowledge(db, &receipt).await?;
-            count += 1;
-        }
-        Ok(count)
-    }
-
-    /// Hold the returned handle for the lifetime of the service.
-    pub async fn start<F, Fut>(
-        &self,
-        db: DatabaseConnection,
-        mut invalidate: F,
-    ) -> Result<CacheRecovery>
-    where
-        F: FnMut(Vec<String>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        self.pending(&db).await?;
-        let queue = self.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                match queue.replay(&db, &mut invalidate).await {
-                    Ok(32) => continue,
-                    Ok(_) => {}
-                    Err(_) => {
-                        log::warn!("cache outbox replay failed, retaining pending invalidations")
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        });
-        Ok(CacheRecovery(Arc::new(Worker(task))))
     }
 }
 

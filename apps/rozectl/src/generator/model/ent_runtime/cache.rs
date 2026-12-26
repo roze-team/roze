@@ -68,7 +68,7 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                 if let Source::Context(ctx)=self.source{{
                     if let Some(cache)=ctx.cache.as_ref(){{
                         anyhow::ensure!(Model::TENANT.is_none()||self.tenant.as_ref().is_some_and(|t|!t.is_null()),"tenant scope required");
-                        if roze_cache::mixed_deployment() || roze_ent::CacheOutbox::new(&cache.key("")).pending(ctx.write_db()?).await? {{
+                        if roze_cache::mixed_deployment() || !cache.model_cache_ready(||async{{roze_ent::CacheOutbox::new(&cache.key("")).read_guard(ctx.write_db()?).await}}).await? {{
                             return self.{method}_primary(value).await;
                         }}
                         let key=roze_cache::model_read_key(&self.cache_key({field:?},&value));

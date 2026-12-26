@@ -265,6 +265,20 @@ async fn main() -> anyhow::Result<()> {
             .id,
         2
     );
+    if cache.live.is_some() {
+        // Saturate the single-connection pool after warming the permit. Both
+        // hits, including a negative entry, must finish without acquiring SQL.
+        cache.revoke_model_cache().await;
+        assert!(users.find_by_id(1).await?.is_some());
+        let occupied = ctx.db.begin().await?;
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            assert!(users.find_by_id(1).await?.is_some());
+            assert!(users.find_by_name("Alice".into()).await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        occupied.rollback().await?;
+    }
     let before = cache.snapshot().await?;
     assert_eq!(before.len(), 3);
     assert!(users
@@ -564,6 +578,9 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(client.recover_cache().await?, 0);
     assert!(!queue.pending(&ctx.db).await?);
     assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(9));
+    if std::env::var_os("ROZECTL_ENT_BENCH").is_some() {
+        benchmark(cache.live.as_ref().expect("benchmark requires Redis"), &url).await?;
+    }
     cache.verify_compatibility().await?;
     assert_eq!(users.delete_many_by_ids(vec![]).await?, 0);
     assert_eq!(users.delete_many_by_ids(vec![1, 2]).await?, 2);
@@ -572,5 +589,163 @@ async fn main() -> anyhow::Result<()> {
     cache.cleanup().await?;
     println!("SQL backend {:?}", ctx.db.get_database_backend());
     println!("graph, cache, transactions and bulk writes passed");
+    Ok(())
+}
+
+/// Opt-in A/B comparison using identical Redis payloads and an eight-connection
+/// primary pool. Count guard renewals separately from fallbacks under contention.
+async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<()> {
+    use roze_ent::CacheOutbox;
+    use std::{sync::Arc, time::Instant};
+    let db = DatabaseConnection::connect(
+        url,
+        PoolOptions {
+            max: 8,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let queue = CacheOutbox::new(&cache.key(""));
+    queue.prepare(&db).await?;
+    // A late grant cannot pass an uncommitted writer, even when the
+    // transaction has already removed its transient gate row.
+    let tx = db.begin().await?;
+    queue.fence_commit(&tx).await?;
+    cache.revoke_model_cache().await;
+    let guard = queue.read_guard(&db);
+    tokio::pin!(guard);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(60), &mut guard)
+            .await
+            .is_err()
+    );
+    tx.rollback().await?;
+    drop(guard.await?.unwrap());
+    // A writer must in turn wait for any refresh that is about to publish.
+    let permit = queue.read_guard(&db).await?.unwrap();
+    let tx = db.begin().await?;
+    {
+        let fence = queue.fence_commit(&tx);
+        tokio::pin!(fence);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut fence)
+                .await
+                .is_err()
+        );
+        drop(permit);
+        fence.await?;
+    }
+    tx.rollback().await?;
+    println!("SQL permit interlock passed");
+    let key = "bench:hot";
+    cache
+        .get_or_set_json_option(key, None, None, || async { Ok(Some(17_i64)) })
+        .await?;
+    for fast in [false, true] {
+        cache.revoke_model_cache().await;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let fallback = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        let start = Instant::now();
+        for _ in 0..8 {
+            let (db, cache, q, checks, fallback) = (
+                db.clone(),
+                cache.clone(),
+                queue.clone(),
+                checks.clone(),
+                fallback.clone(),
+            );
+            tasks.spawn(async move {
+                let mut latencies = Vec::with_capacity(500);
+                for _ in 0..500 {
+                    let t = Instant::now();
+                    let ready = if fast {
+                        cache
+                            .model_cache_ready(|| async {
+                                checks.fetch_add(1, Ordering::Relaxed);
+                                q.read_guard(&db).await
+                            })
+                            .await?
+                    } else {
+                        checks.fetch_add(1, Ordering::Relaxed);
+                        !q.pending(&db).await?
+                    };
+                    if ready {
+                        let result = cache
+                            .get_or_set_json_option::<i64, _, _>(key, None, None, || async {
+                                anyhow::bail!("unexpected miss")
+                            })
+                            .await?;
+                        assert_eq!(result, Some(17));
+                    } else {
+                        fallback.fetch_add(1, Ordering::Relaxed);
+                        db.query_one(Statement::new(db.get_database_backend(), "SELECT 17"))
+                            .await?;
+                    }
+                    latencies.push(t.elapsed().as_micros());
+                }
+                Ok::<_, anyhow::Error>(latencies)
+            });
+        }
+        let mut latencies = vec![];
+        while let Some(task) = tasks.join_next().await {
+            latencies.extend(task??)
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        latencies.sort_unstable();
+        println!(
+            "bench fast={fast} n={} qps={:.0} p95_us={} checks={} fallback={}",
+            latencies.len(),
+            latencies.len() as f64 / elapsed,
+            latencies[3800],
+            checks.load(Ordering::Relaxed),
+            fallback.load(Ordering::Relaxed)
+        );
+        if fast {
+            assert!(checks.load(Ordering::Relaxed) < 400);
+        }
+    }
+    cache.del(key).await?;
+    let tx = db.begin().await?;
+    for i in 0..256 {
+        let key = format!("bench:delete:{i}");
+        cache.set_json(&key, &i, None).await?;
+        queue.enqueue(&tx, [key.as_str()].into_iter()).await?;
+    }
+    queue.fence_commit(&tx).await?;
+    cache.revoke_model_cache().await;
+    tx.commit().await?;
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let op = {
+        let (calls, redis) = (delivered.clone(), cache.clone());
+        move |keys: Vec<String>| {
+            let (calls, redis) = (calls.clone(), redis.clone());
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                redis.invalidate(&keys.into_iter().collect()).await?;
+                Ok(())
+            }
+        }
+    };
+    let t = Instant::now();
+    let mut count = 0;
+    while queue.pending(&db).await? {
+        let (a, b) = tokio::join!(queue.drain(&db, op.clone()), queue.drain(&db, op.clone()));
+        count += a? + b?;
+        anyhow::ensure!(t.elapsed().as_secs() < 60, "backlog did not drain");
+    }
+    println!(
+        "backlog plans={count} workers=2 calls={} elapsed_ms={}",
+        delivered.load(Ordering::Relaxed),
+        t.elapsed().as_millis()
+    );
+    assert_eq!(count, 256);
+    assert_eq!(delivered.load(Ordering::Relaxed), 256);
+    for i in 0..256 {
+        assert!(cache
+            .get_json::<i64>(&format!("bench:delete:{i}"))
+            .await?
+            .is_none());
+    }
     Ok(())
 }

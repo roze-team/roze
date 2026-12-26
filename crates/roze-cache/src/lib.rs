@@ -11,6 +11,7 @@ mod layered;
 pub use layered::LayeredCache;
 
 mod commit;
+mod permit;
 pub use commit::{invalidate_after_commit, PostCommitInvalidationError};
 pub use roze_config::CacheConfig;
 use roze_redis::{namespace_key, NamespacedRedisClient, RedisClient};
@@ -488,6 +489,18 @@ mod tests {
             .unwrap();
         assert_eq!(value, Some(42));
         assert!(reader.is_dirty("user:1"));
+    }
+
+    #[tokio::test]
+    async fn failed_revocation_waits_out_the_read_permit() {
+        let cache = test_cache("redis://127.0.0.1:0/");
+        let start = tokio::time::Instant::now();
+        cache.revoke_model_cache().await;
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(!cache
+            .model_cache_ready(|| async { Ok(Some(())) })
+            .await
+            .unwrap());
     }
 
     #[test]
