@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+crc16 = "0.4"
 anyhow.workspace = true
 redis = {workspace=true, features=["connection-manager"]}
 roze-context={path="../roze-context"}

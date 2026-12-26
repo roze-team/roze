@@ -28,8 +28,8 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
     let flush = if models.iter().any(|m| m.cache) {
         "if let Some(cache)=self.ctx.cache.as_ref(){
             let mut plan=roze_cache::InvalidationPlan::new();
-            for key in pending.into_inner().map_err(|_|anyhow::anyhow!(\"model cache queue poisoned\"))? {plan=plan.key(key)}
-            if !plan.is_empty(){cache.invalidate(&plan).await?;}
+            for key in pending.into_inner().unwrap_or_else(|e|e.into_inner()) {plan=plan.key(key)}
+            roze_cache::invalidate_after_commit(&plan, || cache.invalidate(&plan)).await?;
         }"
     } else {
         ""

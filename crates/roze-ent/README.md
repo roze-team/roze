@@ -93,13 +93,24 @@ let deleted = users.delete_many_by_ids(vec![1, 2]).await?;
 
 The [generated-service test](../../apps/rozectl/tests/ent-runtime/fixture.rs)
 exercises these APIs with SQLite and an in-memory cache double by default.
-Set `ROZECTL_TEST_REDIS_URL` for the live cache checks. Cached misses read the
-primary. Each fill reserves its Redis key for up to 30 seconds and replaces
-the reservation only if it still owns it. A concurrent invalidation removes
-the reservation, including for negative results. The Redis ACL must allow
-single-key EVAL, GET, SET and DEL. Upgrade readers sharing a namespace
-together or switch namespaces, since older readers cannot decode the
-temporary Loading envelope.
+Set `ROZECTL_TEST_REDIS_URL` for standalone Redis or supply comma-separated
+seeds in `ROZECTL_TEST_REDIS_CLUSTER_URLS` for Redis Cluster. Cached misses
+read the primary. Values and negative entries keep the existing `Value` and
+`Missing` formats. Readers can retire legacy `Loading` markers. New fills
+use a separate binary key in the same hash slot for up to 30 seconds.
+The owner alone may publish. After two seconds of contention a reader may
+load directly without populating Redis. Allow EVAL, GET, SET and DEL on
+both payload and reservation keys (binary prefix `\xffroze:fill:`).
+Upgrade invalidating writers together or isolate namespaces during rollout.
+Old writers deleting only the payload cannot cancel a new reservation.
+
+After SQL commit, generated transaction clients attempt cache invalidation
+up to three times with a two-second timeout per attempt. On failure, downcast
+the error to `roze_cache::PostCommitInvalidationError` and retry only
+`cache.invalidate(error.plan())`. Replaying the transaction can duplicate
+writes. Clones of that RedisCache retry pending keys on subsequent model reads
+and bypass stale entries if cleanup fails. Pending keys are process-local.
+Cross-process recovery after a crash requires durable application-level retry.
 
 Graph loaders propagate primary reads to target and join repositories.
 Pass repositories from the same transaction throughout a traversal. Custom

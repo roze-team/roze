@@ -17,13 +17,26 @@ impl ServiceContext {
 #[derive(Default)]
 pub struct TestCache {
     live: Option<roze_cache::RedisCache>,
+    peer: Option<roze_cache::RedisCache>,
+    failures: std::sync::atomic::AtomicUsize,
     keys: Mutex<std::collections::BTreeSet<String>>,
     rows: Mutex<BTreeMap<String, serde_json::Value>>,
     pub removed: Mutex<Vec<String>>,
 }
 impl TestCache {
     pub async fn connect() -> anyhow::Result<Self> {
-        let Ok(url) = std::env::var("ROZECTL_TEST_REDIS_URL") else {
+        let cluster_urls: Vec<_> = std::env::var("ROZECTL_TEST_REDIS_CLUSTER_URLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let Some(url) = cluster_urls
+            .first()
+            .cloned()
+            .or_else(|| std::env::var("ROZECTL_TEST_REDIS_URL").ok())
+        else {
             return Ok(Self::default());
         };
         let namespace = format!(
@@ -33,17 +46,20 @@ impl TestCache {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let cache = roze_cache::RedisCache::connect(&roze_cache::CacheConfig {
+        let config = roze_cache::CacheConfig {
             url,
-            cluster_urls: vec![],
+            cluster_urls,
             namespace,
             default_ttl_secs: 120,
-        })
-        .await?;
+        };
+        let cache = roze_cache::RedisCache::connect(&config).await?;
+        let peer = roze_cache::RedisCache::connect(&config).await?;
+        println!("Redis cluster seeds: {}", config.cluster_urls.len());
         cache.health_check().await?;
         println!("Redis connected");
         Ok(Self {
             live: Some(cache),
+            peer: Some(peer),
             ..Self::default()
         })
     }
@@ -91,6 +107,107 @@ impl TestCache {
         }
         Ok(())
     }
+    pub async fn verify_compatibility(&self) -> anyhow::Result<()> {
+        let (Some(cache), Some(peer)) = (&self.live, &self.peer) else {
+            return Ok(());
+        };
+        let keys = [
+            "{one}:row",
+            "{two}:row",
+            "empty{}tag",
+            "unmatched}tag",
+            "slow",
+            "aborted",
+            "legacy",
+        ];
+        self.keys
+            .lock()
+            .unwrap()
+            .extend(keys.iter().map(|k| k.to_string()));
+        let plan = keys
+            .iter()
+            .fold(roze_cache::InvalidationPlan::new(), |p, k| {
+                p.key(k.to_string())
+            });
+        cache.invalidate(&plan).await?;
+        for key in &keys[..4] {
+            peer.set_json(key, &serde_json::json!({"Value":7}), None)
+                .await?;
+            assert_eq!(
+                cache
+                    .get_or_set_json_option(key, None, None, || async { Ok(Some(99_i64)) })
+                    .await?,
+                Some(7)
+            );
+            peer.set_json(key, &"Missing", None).await?;
+            assert_eq!(
+                cache
+                    .get_or_set_json_option(key, None, None, || async { Ok(Some(99_i64)) })
+                    .await?,
+                None
+            );
+        }
+        cache.invalidate(&plan).await?;
+        for key in &keys[..4] {
+            let value = cache
+                .get_or_set_json_option(key, None, None, || async { Ok(Some(8_i64)) })
+                .await?;
+            assert_eq!(value, Some(8));
+            assert_eq!(
+                peer.get_json::<serde_json::Value>(key).await?,
+                Some(serde_json::json!({"Value":8}))
+            );
+        }
+        peer.set_json(
+            "legacy",
+            &serde_json::json!({"Loading":"previous-version"}),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            cache
+                .get_or_set_json_option("legacy", None, None, || async { Ok(None::<i64>) })
+                .await?,
+            None
+        );
+        assert_eq!(
+            peer.get_json::<String>("legacy").await?.as_deref(),
+            Some("Missing")
+        );
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let load = || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Old readers must see a miss, never an in-band Loading marker.
+            assert!(peer.get_json::<serde_json::Value>("slow").await?.is_none());
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            Ok(Some(11_i64))
+        };
+        let (a, b, c) = tokio::join!(
+            cache.get_or_set_json_option("slow", None, None, load),
+            peer.get_or_set_json_option("slow", None, None, load),
+            cache.get_or_set_json_option("slow", None, None, load)
+        );
+        assert_eq!((a?, b?, c?), (Some(11), Some(11), Some(11)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(cache
+            .get_or_set_json_option::<i64, _, _>("aborted", None, None, || async {
+                anyhow::bail!("load failed")
+            })
+            .await
+            .is_err());
+        let recovered =
+            peer.get_or_set_json_option("aborted", None, None, || async { Ok(Some(9_i64)) });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), recovered).await??,
+            Some(9)
+        );
+        cache.invalidate(&plan).await?;
+        for key in keys {
+            assert!(peer.get_json::<serde_json::Value>(key).await?.is_none());
+        }
+        Ok(())
+    }
     pub async fn cleanup(&self) -> anyhow::Result<()> {
         if let Some(cache) = &self.live {
             let plan = self
@@ -134,7 +251,18 @@ impl TestCache {
             .insert(key.into(), serde_json::to_value(&v)?);
         Ok(v)
     }
+    pub fn fail_next(&self, n: usize) {
+        self.failures.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
     pub async fn invalidate(&self, plan: &roze_cache::InvalidationPlan) -> anyhow::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self
+            .failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("injected Redis failure");
+        }
         if let Some(cache) = &self.live {
             return cache.invalidate(plan).await;
         }

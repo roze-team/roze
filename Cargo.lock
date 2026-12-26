@@ -4750,6 +4750,7 @@ name = "roze-redis"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "crc16",
  "redis",
  "roze-context",
  "serde",

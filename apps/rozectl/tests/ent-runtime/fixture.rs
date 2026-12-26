@@ -413,6 +413,43 @@ async fn main() -> anyhow::Result<()> {
     );
     assert_eq!(orders.soft_delete_many_by_ids(vec![1, 3]).await?, 2);
     assert_eq!(orders.count().await?, 1);
+    // The write is committed exactly once even if the first two DELs fail.
+    cache.fail_next(2);
+    client
+        .transaction(|tx| {
+            Box::pin(async move {
+                tx.user()
+                    .update_many()
+                    .where_(user::id_eq(1))
+                    .add_score(1)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(8));
+    cache.fail_next(3);
+    let result = client
+        .transaction(|tx| {
+            Box::pin(async move {
+                tx.user()
+                    .update_many()
+                    .where_(user::id_eq(1))
+                    .add_score(1)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await;
+    let committed = result
+        .unwrap_err()
+        .downcast::<roze_cache::PostCommitInvalidationError>()
+        .unwrap();
+    assert_eq!(users.find_by_id_primary(1).await?.unwrap().score, Some(9));
+    assert!(!committed.plan().is_empty());
+    cache.invalidate(committed.plan()).await?;
+    assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(9));
+    cache.verify_compatibility().await?;
     assert_eq!(users.delete_many_by_ids(vec![]).await?, 0);
     assert_eq!(users.delete_many_by_ids(vec![1, 2]).await?, 2);
     assert!(users.find_by_id(1).await?.is_none());

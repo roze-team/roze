@@ -169,6 +169,7 @@ pub struct NamespacedRedisClient {
 }
 
 mod bloom;
+mod fill;
 pub use bloom::BloomFilter;
 
 impl NamespacedRedisClient {

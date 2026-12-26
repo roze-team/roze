@@ -10,6 +10,8 @@ mod layered;
 #[cfg(feature = "layered")]
 pub use layered::LayeredCache;
 
+mod commit;
+pub use commit::{invalidate_after_commit, PostCommitInvalidationError};
 pub use roze_config::CacheConfig;
 use roze_redis::{namespace_key, NamespacedRedisClient, RedisClient};
 use roze_singleflight::SingleFlightGroup;
@@ -20,6 +22,7 @@ pub struct RedisCache {
     client: NamespacedRedisClient,
     config: CacheConfig,
     flights: SingleFlightGroup,
+    pending: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, uuid::Uuid>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +135,7 @@ impl RedisCache {
             client,
             config: config.clone(),
             flights: SingleFlightGroup::new(),
+            pending: Default::default(),
         })
     }
 
@@ -178,13 +182,40 @@ impl RedisCache {
         self.client.set_json(key, value, ttl).await
     }
 
+    fn is_dirty(&self, key: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
     pub async fn del(&self, key: &str) -> anyhow::Result<()> {
-        self.client.del(key).await
+        self.invalidate(&InvalidationPlan::new().key(key.to_owned()))
+            .await?;
+        Ok(())
     }
 
     pub async fn invalidate(&self, plan: &InvalidationPlan) -> anyhow::Result<usize> {
         let keys = plan.keys().collect::<Vec<_>>();
-        self.client.del_many(&keys).await?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        // Keep failed or cancelled invalidations visible to all local clones.
+        // A late completion must not clear a newer pending invalidation.
+        let generation = uuid::Uuid::now_v7();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &keys {
+                pending.insert((*key).to_owned(), generation);
+            }
+        }
+        self.client.invalidate_fills(&keys).await?;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &keys {
+            if pending.get(*key) == Some(&generation) {
+                pending.remove(*key);
+            }
+        }
         Ok(keys.len())
     }
 
@@ -273,69 +304,69 @@ impl RedisCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
     {
-        // A DEL cancels the in-flight fill as well as any cached value.
-        // A new miss gets a different flight key, so a post-commit reader
-        // cannot join an older loader still reading its database snapshot.
-        let token = loop {
-            match self.client.get_json::<CachedEnvelope<T>>(key).await? {
+        // Never expose a reservation in a key read by legacy clients.
+        // Only a reservation owner can populate the cache. Other processes poll
+        // briefly, then load without publishing if the leader stalled.
+        if self.is_dirty(key) {
+            let plan = InvalidationPlan::new().key(key.to_owned());
+            if self.invalidate(&plan).await.is_err() {
+                return loader().await;
+            }
+        }
+        let token = uuid::Uuid::now_v7().to_string();
+        let mut delay = 5;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let legacy = match self.client.get_json::<CachedEnvelope<T>>(key).await? {
                 Some(CachedEnvelope::Value(value)) => return Ok(Some(value)),
                 Some(CachedEnvelope::Missing) => return Ok(None),
-                Some(CachedEnvelope::Loading(token)) => break token,
-                None => {
-                    let token = uuid::Uuid::now_v7().to_string();
-                    if self
-                        .client
-                        .set_json_if_absent(
-                            key,
-                            &CachedEnvelope::<T>::Loading(token.clone()),
-                            Duration::from_secs(30),
-                        )
-                        .await?
-                    {
-                        break token;
-                    }
-                }
+                Some(marker @ CachedEnvelope::Loading(_)) => Some(serde_json::to_string(&marker)?),
+                None => None,
+            };
+            if self
+                .client
+                .reserve_fill(key, &token, legacy.as_deref())
+                .await?
+            {
+                break;
             }
-        };
-        let cache_key = format!(
-            "option:{}:{}:{token}",
-            std::any::type_name::<T>(),
-            self.key(key)
-        );
-        self.flights
-            .do_call(cache_key, || async {
-                let loaded = loader().await.map_err(|err| err.to_string())?;
-                let (envelope, expiry) = match &loaded {
-                    Some(value) => {
-                        let ttl = ttl
-                            .unwrap_or_else(|| Duration::from_secs(self.config.default_ttl_secs));
-                        (
-                            CachedEnvelope::Value(value),
-                            jittered_ttl(&self.key(key), ttl, 0.05),
-                        )
-                    }
-                    None => {
-                        let ttl = negative_ttl.unwrap_or_else(|| {
-                            Duration::from_secs(
-                                self.config.default_ttl_secs.saturating_div(6).clamp(5, 60),
-                            )
-                        });
-                        (CachedEnvelope::Missing, default_negative_ttl(ttl))
-                    }
-                };
-                self.client
-                    .replace_json_if_equal(
-                        key,
-                        &CachedEnvelope::<T>::Loading(token),
-                        &envelope,
-                        expiry,
+            if tokio::time::Instant::now() >= deadline {
+                return loader().await;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(100);
+        }
+        let result: anyhow::Result<Option<T>> = async {
+            let loaded = loader().await?;
+            let (envelope, expiry) = match &loaded {
+                Some(value) => {
+                    let ttl =
+                        ttl.unwrap_or_else(|| Duration::from_secs(self.config.default_ttl_secs));
+                    (
+                        CachedEnvelope::Value(value),
+                        jittered_ttl(&self.key(key), ttl, 0.05),
                     )
-                    .await
-                    .map_err(|err| err.to_string())?;
-                Ok(loaded)
-            })
-            .await
-            .map_err(anyhow::Error::msg)
+                }
+                None => {
+                    let ttl = negative_ttl.unwrap_or_else(|| {
+                        Duration::from_secs(
+                            self.config.default_ttl_secs.saturating_div(6).clamp(5, 60),
+                        )
+                    });
+                    (CachedEnvelope::Missing, default_negative_ttl(ttl))
+                }
+            };
+            self.client
+                .publish_fill(key, &token, &envelope, expiry)
+                .await?;
+            Ok(loaded)
+        }
+        .await;
+        if result.is_err() {
+            // Ownership is checked in Redis. Expiry also covers cancellation.
+            let _ = self.client.release_fill(key, &token).await;
+        }
+        result
     }
 }
 
@@ -389,22 +420,46 @@ fn current_millis() -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn namespaces_keys() {
+    fn test_cache(url: &str) -> RedisCache {
         let config = CacheConfig {
-            url: "redis://127.0.0.1/".to_string(),
+            url: url.to_owned(),
             cluster_urls: Vec::new(),
             namespace: "roze".to_string(),
             default_ttl_secs: 300,
         };
-        let cache = RedisCache {
+        RedisCache {
             client: RedisClient::open(config.url.as_str())
                 .expect("client")
                 .with_namespace(config.namespace.clone()),
             config,
             flights: SingleFlightGroup::new(),
-        };
+            pending: Default::default(),
+        }
+    }
 
+    #[tokio::test]
+    async fn failed_invalidation_bypasses_cache_on_cloned_reader() {
+        let cache = test_cache("redis://127.0.0.1:0/");
+        let reader = cache.clone();
+        let plan = InvalidationPlan::new().key("user:1");
+        let failure = invalidate_after_commit(&plan, || cache.invalidate(&plan))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.plan().keys().collect::<Vec<_>>(), vec!["user:1"]);
+        assert!(!failure.to_string().contains("user:1"));
+        assert!(reader.is_dirty("user:1"));
+        assert!(!reader.is_dirty("user:2"));
+        let value = reader
+            .get_or_set_json_option("user:1", None, None, || async { Ok(Some(42)) })
+            .await
+            .unwrap();
+        assert_eq!(value, Some(42));
+        assert!(reader.is_dirty("user:1"));
+    }
+
+    #[test]
+    fn namespaces_keys() {
+        let cache = test_cache("redis://127.0.0.1/");
         assert_eq!(cache.key("user:1"), "roze:user:1");
     }
 
