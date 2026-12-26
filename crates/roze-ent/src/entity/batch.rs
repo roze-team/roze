@@ -85,6 +85,27 @@ async fn write_rows<E: Entity>(
         if values.is_empty() || values.len() != E::COLUMNS.len() {
             return Err(DbErr::Custom("invalid entity column count".into()));
         }
+        if let Some(tenant) = E::TENANT {
+            if !E::COLUMNS
+                .iter()
+                .zip(&values)
+                .any(|(&c, v)| c == tenant && !v.is_null())
+            {
+                return Err(DbErr::Custom("tenant scope required".into()));
+            }
+        }
+        if upsert
+            && E::PRIMARY.iter().any(|pk| {
+                !E::COLUMNS
+                    .iter()
+                    .zip(&values)
+                    .any(|(c, v)| c == pk && !v.is_null())
+            })
+        {
+            return Err(DbErr::Custom(
+                "upsert requires complete primary keys".into(),
+            ));
+        }
         let args = values
             .into_iter()
             .map(|v| sql.bind(v))
@@ -186,6 +207,13 @@ pub async fn insert_columns<E: Entity>(
     columns: &[&str],
     values: Vec<Value>,
 ) -> Result<u64, DbErr> {
+    if columns
+        .iter()
+        .enumerate()
+        .any(|(i, c)| columns[..i].contains(c))
+    {
+        return Err(DbErr::Custom("duplicate insert column".into()));
+    }
     if columns.is_empty() || columns.len() != values.len() {
         return Err(DbErr::Custom("invalid insert width".into()));
     }

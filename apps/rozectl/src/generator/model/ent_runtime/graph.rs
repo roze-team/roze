@@ -77,8 +77,8 @@ impl Path {
             let b = columns(j, &[&v.source_field])?;
             let c = columns(j, &[&v.target_field])?;
             let d = columns(target, &[&v.target_ref_field])?;
-            path.forward=format!("roze_ent::Relation::new(nodes,{a},{b})?.via({join}.read()?,{join}.select(),{c},{d}).await?");
-            path.reverse=format!("roze_ent::Relation::new(&targets,{d},{c})?.via({join}.read()?,{join}.select(),{b},{a}).await?");
+            path.forward=format!("roze_ent::Relation::new(nodes,{a},{b})?.via({join}.graph_db(primary)?,{join}.select(),{c},{d}).await?");
+            path.reverse=format!("roze_ent::Relation::new(&targets,{d},{c})?.via({join}.graph_db(primary)?,{join}.select(),{b},{a}).await?");
             let decl = format!(",{join}:&crate::model::{}Repository<'_>", j.name);
             path.args = format!("{decl}{arg}");
             path.pass = format!(",{join},{repo}");
@@ -138,6 +138,16 @@ pub(super) fn render(
         );
         let query = format!("crate::model::{target_mod}::{t}Query<'b,'c>");
         let node_trait = format!("crate::model::{target_mod}::{t}LoadedNode");
+        let check_join = if e.through.is_some() {
+            "roze_ent::Relation::check_source(root,edge_join.graph_db(primary)?)?;"
+        } else {
+            ""
+        };
+        let traverse_join = if e.through.is_some() {
+            "let primary=false; roze_ent::Relation::check_source(edge_repo.read()?,edge_join.read()?)?;"
+        } else {
+            ""
+        };
         let terminal = if p.one { "first" } else { "all" };
         writeln!(
             out,
@@ -148,6 +158,7 @@ pub(super) fn render(
             impl<T> {name}LoadedNode for {loaded}Nested<T>{{fn loaded_node(&self)->&Model{{&self.node}}}}
             impl Model{{
                 pub async fn traverse_{m}<'b,'c>(&self{typed})->anyhow::Result<{query}>{{
+                    {traverse_join}
                     let nodes=std::slice::from_ref(self);
                     let index={forward};
                     Ok(edge_repo.query().where_(index.predicate()))
@@ -157,27 +168,37 @@ pub(super) fn render(
                 }}
             }}
             impl<'r,'a> {name}Query<'r,'a>{{
-                async fn load_{m}<'b,'c,T,F,Fut>(nodes:&[Model]{typed},load:F)->anyhow::Result<Vec<Vec<T>>>
+                async fn load_{m}<'b,'c,T,F,Fut>(root:&dyn ConnectionTrait,primary:bool,nodes:&[Model]{typed},load:F)->anyhow::Result<Vec<Vec<T>>>
                 where T:Clone+{node_trait},F:FnOnce({query})->Fut,Fut:std::future::Future<Output=anyhow::Result<Vec<T>>>{{
+                    roze_ent::Relation::check_source(root,edge_repo.graph_db(primary)?)?;
+                    {check_join}
                     if nodes.is_empty(){{return Ok(Vec::new())}}
                     let index={forward};
-                    let targets=load(edge_repo.query().where_(index.predicate())).await?;
+                    if index.is_empty(){{return Ok(vec![Vec::new();nodes.len()])}}
+                    let query=edge_repo.query().where_(index.predicate());
+                    let targets=load(if primary{{query.primary()}}else{{query}}).await?;
                     Ok(index.group(targets,|item|item.loaded_node())?)
                 }}
                 pub async fn all_with_{m}_nested<'b,'c,T,F,Fut>(self{typed},load:F)->anyhow::Result<Vec<{loaded}Nested<T>>>
                 where T:Clone+{node_trait},F:FnOnce({query})->Fut,Fut:std::future::Future<Output=anyhow::Result<Vec<T>>>{{
+                    let primary=self.primary; let root=self.repo.graph_db(primary)?;
                     let nodes=self.all().await?;
-                    let groups=Self::load_{m}(&nodes{pass},load).await?;
+                    let groups=Self::load_{m}(root,primary,&nodes{pass},load).await?;
                     Ok(nodes.into_iter().zip(groups).map(|(node,rows)|{loaded}Nested{{node,edge:{take}}}).collect())
                 }}
                 pub async fn all_with_{m}(self{args})->anyhow::Result<Vec<{loaded}>>{{
                     self.all_with_{m}_nested({pass_no_comma},|q|q.all()).await
                 }}
                 pub async fn first_with_{m}(self{args})->anyhow::Result<Option<{loaded}>>{{
-                    Ok(self.limit(1).all_with_{m}({pass_no_comma}).await?.into_iter().next())
+                    Ok(self.cap(1).all_with_{m}({pass_no_comma}).await?.into_iter().next())
                 }}
                 async fn filter_{m}(self{ra},predicates:impl IntoIterator<Item=Predicate>,negated:bool)->anyhow::Result<Self>{{
-                    let targets=edge_repo.query().where_all(predicates).all().await?;
+                    let primary=self.primary;
+                    let root=self.repo.graph_db(primary)?;
+                    roze_ent::Relation::check_source(root,edge_repo.graph_db(primary)?)?;
+                    {check_join}
+                    let query=edge_repo.query().where_all(predicates);
+                    let targets=if primary{{query.primary()}}else{{query}}.all().await?;
                     let index={reverse};
                     let predicate=index.predicate();
                     Ok(self.where_(if negated{{predicate.negate()}}else{{predicate}}))
@@ -206,7 +227,7 @@ pub(super) fn render(
                         self.all_with_{m}_nested({first},|q|q.all_with_{second}({last})).await
                     }}
                     pub async fn first_with_{method}(self{params})->anyhow::Result<Option<{path}>>{{
-                        Ok(self.limit(1).all_with_{method}({call}).await?.into_iter().next())
+                        Ok(self.cap(1).all_with_{method}({call}).await?.into_iter().next())
                     }}
                 }}
             "#,
@@ -231,13 +252,14 @@ pub(super) fn render(
                 impl {name}LoadedNode for {pair}{{fn loaded_node(&self)->&Model{{&self.node}}}}
                 impl<'r,'a> {name}Query<'r,'a>{{
                     pub async fn all_with_{method}(self{params})->anyhow::Result<Vec<{pair}>>{{
-                        let nodes=self.all().await?;
-                        let left=Self::load_{m}(&nodes{pass},|q|q.all()).await?;
-                        let right=Self::load_{other_method}(&nodes{other_pass},|q|q.all()).await?;
+                        let primary=self.primary; let root=self.repo.graph_db(primary)?;
+                    let nodes=self.all().await?;
+                        let left=Self::load_{m}(root,primary,&nodes{pass},|q|q.all()).await?;
+                        let right=Self::load_{other_method}(root,primary,&nodes{other_pass},|q|q.all()).await?;
                         Ok(nodes.into_iter().zip(left).zip(right).map(|((node,x),y)|{pair}{{node,{a}:{x},{b}:{y}}}).collect())
                     }}
                     pub async fn first_with_{method}(self{params})->anyhow::Result<Option<{pair}>>{{
-                        Ok(self.limit(1).all_with_{method}({call}).await?.into_iter().next())
+                        Ok(self.cap(1).all_with_{method}({call}).await?.into_iter().next())
                     }}
                 }}
             "#,

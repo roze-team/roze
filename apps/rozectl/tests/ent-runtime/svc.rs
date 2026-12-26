@@ -60,6 +60,37 @@ impl TestCache {
         }
         Ok(entries)
     }
+    pub async fn verify_inflight_invalidation(&self) -> anyhow::Result<()> {
+        let Some(cache) = &self.live else {
+            return Ok(());
+        };
+        for old in [None, Some(1_i64)] {
+            let key = "inflight-user";
+            self.keys.lock().unwrap().insert(key.into());
+            let plan = roze_cache::InvalidationPlan::new().key(key.to_owned());
+            cache.invalidate(&plan).await?;
+            let first = cache.get_or_set_json_option(key, None, None, || async {
+                // A write commits after this reader took its database snapshot.
+                cache.invalidate(&plan).await?;
+                let fresh = cache
+                    .get_or_set_json_option(key, None, None, || async { Ok(Some(2_i64)) })
+                    .await?;
+                assert_eq!(fresh, Some(2));
+                Ok(old)
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), first).await??,
+                old
+            );
+            let cached = cache
+                .get_or_set_json_option::<i64, _, _>(key, None, None, || async {
+                    anyhow::bail!("new value lost")
+                })
+                .await?;
+            assert_eq!(cached, Some(2));
+        }
+        Ok(())
+    }
     pub async fn cleanup(&self) -> anyhow::Result<()> {
         if let Some(cache) = &self.live {
             let plan = self

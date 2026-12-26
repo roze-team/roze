@@ -69,7 +69,7 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                     if let Some(cache)=ctx.cache.as_ref(){{
                         anyhow::ensure!(Model::TENANT.is_none()||self.tenant.as_ref().is_some_and(|t|!t.is_null()),"tenant scope required");
                         let key=self.cache_key({field:?},&value);
-                        return cache.get_or_set_json_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),||self.{method}_uncached(value)).await;
+                        return cache.get_or_set_json_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),||self.{method}_primary(value)).await;
                     }}
                 }}
             "#
@@ -81,6 +81,7 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
         out.push_str(
             "fn caching(&self)->bool{false}
             async fn invalidate(&self,_:&[Model])->anyhow::Result<()>{Ok(())}
+            async fn invalidate_sets(&self,_:&[Model],_:&[Model])->anyhow::Result<()>{Ok(())}
         }",
         );
     } else {
@@ -96,9 +97,12 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                 match self.source{{Source::Connection(_)=>false,Source::Context(ctx)|Source::Transaction(ctx,_,_)=>ctx.cache.is_some()}}
             }}
             async fn invalidate(&self,rows:&[Model])->anyhow::Result<()>{{
-                if !self.caching()||rows.is_empty(){{return Ok(())}}
+                self.invalidate_sets(rows,&[]).await
+            }}
+            async fn invalidate_sets(&self,rows:&[Model],other:&[Model])->anyhow::Result<()>{{
+                if !self.caching()||(rows.is_empty()&&other.is_empty()){{return Ok(())}}
                 let mut keys=std::collections::BTreeSet::new();
-                for row in rows{{{invalidate}}}
+                for row in rows.iter().chain(other){{{invalidate}}}
                 match self.source{{
                     Source::Transaction(_,_,pending)=>pending.lock().map_err(|_|anyhow::anyhow!("model cache queue poisoned"))?.extend(keys),
                     Source::Context(ctx)=>if let Some(cache)=ctx.cache.as_ref(){{

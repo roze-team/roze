@@ -83,6 +83,22 @@ impl Relation {
             roots: rows.len(),
         })
     }
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+    /// An edge read must see the same transaction snapshot as its root.
+    pub fn check_source(
+        root: &dyn ConnectionTrait,
+        edge: &dyn ConnectionTrait,
+    ) -> Result<(), DbErr> {
+        match (root.transaction_ref(), edge.transaction_ref()) {
+            (None, None) => Ok(()),
+            (Some(a), Some(b)) if std::ptr::eq(a, b) => Ok(()),
+            _ => Err(DbErr::Custom(
+                "graph repositories must share one transaction".into(),
+            )),
+        }
+    }
     pub fn predicate(&self) -> Predicate {
         Predicate::Keys(
             self.columns,

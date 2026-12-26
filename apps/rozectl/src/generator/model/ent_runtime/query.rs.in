@@ -84,6 +84,10 @@ impl<'r, 'a> __NameQuery<'r, 'a> {
         self.select = self.select.limit(n);
         self
     }
+    fn cap(mut self, max: u64) -> Self {
+        self.select = self.select.cap(max);
+        self
+    }
     pub fn offset(mut self, n: u64) -> Self {
         self.select = self.select.offset(n);
         self
@@ -114,10 +118,10 @@ impl<'r, 'a> __NameQuery<'r, 'a> {
         roze_orm::execute_chain(&ReadRows, &chain, self).await
     }
     pub async fn first(self) -> anyhow::Result<Option<Model>> {
-        Ok(self.limit(1).all().await?.into_iter().next())
+        Ok(self.cap(1).all().await?.into_iter().next())
     }
     pub async fn only(self) -> anyhow::Result<Model> {
-        let mut rows = self.limit(2).all().await?;
+        let mut rows = self.cap(2).all().await?;
         anyhow::ensure!(rows.len() == 1, "expected exactly one row");
         Ok(rows.remove(0))
     }
@@ -319,6 +323,9 @@ impl<'a> __NameRepository<'a> {
     pub fn delete_many(&self) -> __NameDeleteMany<'_, 'a> {
         self.bulk(true, self.select())
     }
+    pub(super) fn graph_db(&self, primary: bool) -> anyhow::Result<&dyn ConnectionTrait> {
+        if primary { self.write() } else { self.read() }
+    }
     pub async fn list(&self) -> anyhow::Result<Vec<Model>> {
         self.query().all().await
     }
@@ -355,8 +362,7 @@ impl<'a> __NameRepository<'a> {
             "upsert" | "upsert_many" => roze_ent::upsert_many(db, rows).await?,
             _ => roze_ent::insert_many(db, rows).await?,
         };
-        self.invalidate(&old).await?;
-        self.invalidate(rows).await?;
+        self.invalidate_sets(&old, rows).await?;
         self.after(op, n)?;
         Ok(n)
     }

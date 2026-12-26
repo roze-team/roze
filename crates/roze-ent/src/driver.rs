@@ -74,6 +74,10 @@ impl Statement {
 
 #[async_trait]
 pub trait ConnectionTrait: Sync {
+    /// Connection wrappers should forward the underlying transaction for graph reads.
+    fn transaction_ref(&self) -> Option<&DatabaseTransaction> {
+        None
+    }
     fn get_database_backend(&self) -> DbBackend;
     async fn execute(&self, stmt: Statement) -> Result<u64, DbErr>;
     async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr>;
@@ -137,14 +141,15 @@ macro_rules! drivers {
                 match self { $( #[cfg(feature=$feature)] Self::$db(tx)=>Ok(tx.into_inner().rollback().await?), )+ }
             }
         }
-        impl_connection!(DatabaseConnection, pool, pool, $( $feature => $db ),+);
-        impl_connection!(DatabaseTransaction, tx, &mut **tx.lock().await, $( $feature => $db ),+);
+        impl_connection!(DatabaseConnection, pool, [], pool, $( $feature => $db ),+);
+        impl_connection!(DatabaseTransaction, tx, [fn transaction_ref(&self) -> Option<&DatabaseTransaction> { Some(self) }], &mut **tx.lock().await, $( $feature => $db ),+);
     }
 }
 macro_rules! impl_connection {
-    ($ty:ident, $conn:ident, $exec:expr, $( $feature:literal => $db:ident ),+) => {
+    ($ty:ident, $conn:ident, [$($extra:item)*], $exec:expr, $( $feature:literal => $db:ident ),+) => {
         #[async_trait]
         impl ConnectionTrait for $ty {
+            $($extra)*
             fn get_database_backend(&self)->DbBackend {
                 match *self { $( #[cfg(feature=$feature)] Self::$db(_)=>DbBackend::$db, )+ }
             }

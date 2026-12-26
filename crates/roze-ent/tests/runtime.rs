@@ -196,3 +196,49 @@ async fn single_row_reads_stop_at_first_result_and_release_connection() -> Resul
     assert_eq!(row.try_get::<i64>("id")?, 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn bulk_validation_precedes_every_write() -> Result<(), DbErr> {
+    struct Item(Option<i64>, Option<i64>);
+    impl Entity for Item {
+        const TABLE: &'static str = "items";
+        const COLUMNS: &'static [&'static str] = &["id", "tenant", "price"];
+        const PRIMARY: &'static [&'static str] = &["id"];
+        const TENANT: Option<&'static str> = Some("tenant");
+        fn values(&self) -> Vec<Value> {
+            vec![self.0.into(), self.1.into(), 10i64.into()]
+        }
+        fn decode(_: &QueryResult) -> Result<Self, DbErr> {
+            unreachable!()
+        }
+    }
+    let db = DatabaseConnection::connect(
+        "sqlite::memory:",
+        PoolOptions {
+            max: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    db.execute_unprepared(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant INTEGER, price INTEGER)",
+    )
+    .await?;
+    let valid = || Item(Some(1), Some(9));
+    assert!(insert_many(&db, &[valid(), Item(Some(2), None)])
+        .await
+        .is_err());
+    assert!(upsert_many(&db, &[valid(), Item(None, Some(9))])
+        .await
+        .is_err());
+    assert!(insert_columns::<Item>(
+        &db,
+        &["tenant", "tenant"],
+        vec![9_i64.into(), 10_i64.into()]
+    )
+    .await
+    .is_err());
+    assert_eq!(Item::select().eq("tenant", 9_i64).count(&db).await?, 0);
+    assert_eq!(upsert_many(&db, &[valid()]).await?, 1);
+    Ok(())
+}

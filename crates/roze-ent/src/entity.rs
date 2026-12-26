@@ -98,6 +98,12 @@ impl<E: Entity> Select<E> {
         self.page = Some((self.page.unwrap_or_default().0, n));
         self
     }
+    /// Bound terminal reads without widening an existing page or losing its offset.
+    pub fn cap(mut self, max: u64) -> Self {
+        let (offset, limit) = self.page.unwrap_or((0, max));
+        self.page = Some((offset, limit.min(max)));
+        self
+    }
     pub fn offset(mut self, n: u64) -> Self {
         self.page = Some((n, self.page.map_or(i64::MAX as u64, |p| p.1)));
         self
@@ -187,12 +193,8 @@ impl<E: Entity> Select<E> {
             .map(E::decode)
             .collect()
     }
-    pub async fn one(mut self, db: &dyn ConnectionTrait) -> Result<Option<E>, DbErr> {
-        self.page = Some(
-            self.page
-                .map_or((0, 1), |(offset, limit)| (offset, limit.min(1))),
-        );
-        Ok(self.all(db).await?.into_iter().next())
+    pub async fn one(self, db: &dyn ConnectionTrait) -> Result<Option<E>, DbErr> {
+        Ok(self.cap(1).all(db).await?.into_iter().next())
     }
     pub async fn count(&self, db: &dyn ConnectionTrait) -> Result<u64, DbErr> {
         let mut sql = Sql::new(db);

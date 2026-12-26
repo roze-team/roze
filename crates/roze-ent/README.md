@@ -92,7 +92,19 @@ let deleted = users.delete_many_by_ids(vec![1, 2]).await?;
   transaction client when application cache invalidation is required.
 
 The [generated-service test](../../apps/rozectl/tests/ent-runtime/fixture.rs)
-exercises these APIs with SQLite and an in-memory cache double.
+exercises these APIs with SQLite and an in-memory cache double by default.
+Set `ROZECTL_TEST_REDIS_URL` for the live cache checks. Cached misses read the
+primary. Each fill reserves its Redis key for up to 30 seconds and replaces
+the reservation only if it still owns it. A concurrent invalidation removes
+the reservation, including for negative results. The Redis ACL must allow
+single-key EVAL, GET, SET and DEL. Upgrade readers sharing a namespace
+together or switch namespaces, since older readers cannot decode the
+temporary Loading envelope.
+
+Graph loaders propagate primary reads to target and join repositories.
+Pass repositories from the same transaction throughout a traversal. Custom
+connection wrappers must forward `ConnectionTrait::transaction_ref`.
+Terminal reads respect an existing smaller limit, including zero.
 
 ## Migrating existing services
 

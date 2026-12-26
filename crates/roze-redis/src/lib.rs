@@ -295,6 +295,55 @@ impl NamespacedRedisClient {
         Ok(())
     }
 
+    /// Reserve a missing cache key until invalidation or expiry.
+    pub async fn set_json_if_absent<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(!ttl.is_zero(), "Redis expiry must be positive");
+        let result: Option<String> = self
+            .query(
+                redis::cmd("SET")
+                    .arg(self.key(key))
+                    .arg(serde_json::to_vec(value)?)
+                    .arg("PX")
+                    .arg(i64::try_from(ttl.as_millis().max(1))?)
+                    .arg("NX"),
+            )
+            .await?;
+        Ok(result.is_some())
+    }
+
+    /// Replace only the exact serialized value seen by this loader. A single
+    /// Redis key keeps the compare and write atomic even in cluster mode.
+    pub async fn replace_json_if_equal<T: Serialize, U: Serialize>(
+        &self,
+        key: &str,
+        expected: &T,
+        value: &U,
+        ttl: Duration,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(!ttl.is_zero(), "Redis expiry must be positive");
+        const REPLACE: &str = r#"
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+            return 1
+        "#;
+        Ok(self
+            .query(
+                redis::cmd("EVAL")
+                    .arg(REPLACE)
+                    .arg(1)
+                    .arg(self.key(key))
+                    .arg(serde_json::to_vec(expected)?)
+                    .arg(serde_json::to_vec(value)?)
+                    .arg(i64::try_from(ttl.as_millis().max(1))?),
+            )
+            .await?)
+    }
+
     pub async fn del(&self, key: &str) -> anyhow::Result<()> {
         let _: () = self.query(redis::cmd("DEL").arg(self.key(key))).await?;
         Ok(())

@@ -132,6 +132,31 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(users.find_by_id(1).await?.unwrap().name, "Ada");
     assert_eq!(users.find_by_name("Ada".into()).await?.unwrap().id, 1);
     assert!(users.find_by_name("Alice".into()).await?.is_none());
+    assert!(users.query().limit(0).first().await?.is_none());
+    assert!(!users.query().limit(0).exists().await?);
+    assert!(users
+        .query()
+        .limit(0)
+        .first_with_orders_then_user(&orders, &users)
+        .await?
+        .is_none());
+    assert!(users
+        .query()
+        .limit(0)
+        .first_with_orders_and_groups(&orders, &members, &groups)
+        .await?
+        .is_none());
+    assert_eq!(
+        users
+            .query()
+            .order_by_id_asc()
+            .offset(1)
+            .first()
+            .await?
+            .unwrap()
+            .id,
+        2
+    );
     let before = cache.snapshot().await?;
     assert_eq!(before.len(), 3);
     assert!(users
@@ -220,6 +245,43 @@ async fn main() -> anyhow::Result<()> {
             .all_with_orders_then_user(&OrderRepository::on(&db), &roots)
             .await?;
         assert_eq!(db.1.load(Ordering::SeqCst), 3);
+    }
+    {
+        let db = CountReads(&ctx.db, AtomicUsize::new(0));
+        let roots = OrderRepository::on(&db);
+        let users = UserRepository::on(&db);
+        let missing = roots
+            .query()
+            .where_(order::id_eq(4))
+            .all_with_user(&users)
+            .await?;
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].edge.is_none());
+        assert_eq!(
+            db.1.load(Ordering::SeqCst),
+            1,
+            "all-null foreign keys need no target query"
+        );
+    }
+    {
+        let tx = ctx.db.begin().await?;
+        let roots = UserRepository::on(&tx);
+        let join = MembershipRepository::on(&tx);
+        let targets = GroupRepository::on(&tx);
+        assert!(roots
+            .query()
+            .all_with_groups(&members, &targets)
+            .await
+            .is_err());
+        assert!(roots.query().has_groups(&groups, &join).await.is_err());
+        assert!(roots.query().all_with_orders(&orders).await.is_err());
+        let loaded = roots
+            .query()
+            .primary()
+            .all_with_groups(&join, &targets)
+            .await?;
+        assert_eq!(loaded.len(), 2);
+        tx.rollback().await?;
     }
     let page = users
         .query()
@@ -354,6 +416,7 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(users.delete_many_by_ids(vec![]).await?, 0);
     assert_eq!(users.delete_many_by_ids(vec![1, 2]).await?, 2);
     assert!(users.find_by_id(1).await?.is_none());
+    cache.verify_inflight_invalidation().await?;
     cache.cleanup().await?;
     println!("SQL backend {:?}", ctx.db.get_database_backend());
     println!("graph, cache, transactions and bulk writes passed");

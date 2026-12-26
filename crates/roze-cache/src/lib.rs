@@ -26,6 +26,7 @@ pub struct RedisCache {
 enum CachedEnvelope<T> {
     Value(T),
     Missing,
+    Loading(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,70 +273,69 @@ impl RedisCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
     {
-        let cache_key = format!("option:{}:{}", std::any::type_name::<T>(), self.key(key));
-        let result = self
-            .flights
-            .do_call(cache_key, || async {
-                if let Some(envelope) = self
-                    .get_envelope::<T>(key)
-                    .await
-                    .map_err(|err| err.to_string())?
-                {
-                    return Ok(match envelope {
-                        CachedEnvelope::Value(value) => Some(value),
-                        CachedEnvelope::Missing => None,
-                    });
+        // A DEL cancels the in-flight fill as well as any cached value.
+        // A new miss gets a different flight key, so a post-commit reader
+        // cannot join an older loader still reading its database snapshot.
+        let token = loop {
+            match self.client.get_json::<CachedEnvelope<T>>(key).await? {
+                Some(CachedEnvelope::Value(value)) => return Ok(Some(value)),
+                Some(CachedEnvelope::Missing) => return Ok(None),
+                Some(CachedEnvelope::Loading(token)) => break token,
+                None => {
+                    let token = uuid::Uuid::now_v7().to_string();
+                    if self
+                        .client
+                        .set_json_if_absent(
+                            key,
+                            &CachedEnvelope::<T>::Loading(token.clone()),
+                            Duration::from_secs(30),
+                        )
+                        .await?
+                    {
+                        break token;
+                    }
                 }
-
+            }
+        };
+        let cache_key = format!(
+            "option:{}:{}:{token}",
+            std::any::type_name::<T>(),
+            self.key(key)
+        );
+        self.flights
+            .do_call(cache_key, || async {
                 let loaded = loader().await.map_err(|err| err.to_string())?;
-                match loaded {
+                let (envelope, expiry) = match &loaded {
                     Some(value) => {
                         let ttl = ttl
                             .unwrap_or_else(|| Duration::from_secs(self.config.default_ttl_secs));
-                        let ttl = jittered_ttl(self.key(key).as_str(), ttl, 0.05);
-                        self.set_envelope(key, &CachedEnvelope::Value(value.clone()), Some(ttl))
-                            .await
-                            .map_err(|err| err.to_string())?;
-                        Ok(Some(value))
+                        (
+                            CachedEnvelope::Value(value),
+                            jittered_ttl(&self.key(key), ttl, 0.05),
+                        )
                     }
                     None => {
-                        let negative_cache_ttl = negative_ttl.unwrap_or_else(|| {
+                        let ttl = negative_ttl.unwrap_or_else(|| {
                             Duration::from_secs(
                                 self.config.default_ttl_secs.saturating_div(6).clamp(5, 60),
                             )
                         });
-                        let ttl = default_negative_ttl(negative_cache_ttl);
-                        self.set_envelope(key, &CachedEnvelope::<T>::Missing, Some(ttl))
-                            .await
-                            .map_err(|err| err.to_string())?;
-                        Ok(None)
+                        (CachedEnvelope::Missing, default_negative_ttl(ttl))
                     }
-                }
+                };
+                self.client
+                    .replace_json_if_equal(
+                        key,
+                        &CachedEnvelope::<T>::Loading(token),
+                        &envelope,
+                        expiry,
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok(loaded)
             })
-            .await;
-        let result = result.map_err(anyhow::Error::msg)?;
-
-        Ok(result)
-    }
-
-    async fn set_envelope<T>(
-        &self,
-        key: &str,
-        value: &CachedEnvelope<T>,
-        ttl: Option<Duration>,
-    ) -> anyhow::Result<()>
-    where
-        T: Serialize,
-    {
-        let ttl = ttl.unwrap_or_else(|| Duration::from_secs(self.config.default_ttl_secs));
-        self.client.set_json(key, value, ttl).await
-    }
-
-    async fn get_envelope<T>(&self, key: &str) -> anyhow::Result<Option<CachedEnvelope<T>>>
-    where
-        T: DeserializeOwned,
-    {
-        self.client.get_json(key).await
+            .await
+            .map_err(anyhow::Error::msg)
     }
 }
 
