@@ -151,6 +151,13 @@ macro_rules! impl_connection {
             async fn execute(&self,stmt:Statement)->Result<u64,DbErr>{
                 match *self { $( #[cfg(feature=$feature)] Self::$db(ref $conn)=>Ok(bound_query!(stmt,$db).execute($exec).await?.rows_affected()), )+ }
             }
+            async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+                match *self {
+                    $( #[cfg(feature=$feature)]
+                    Self::$db(ref $conn) => Ok(bound_query!(stmt,$db)
+                        .fetch_optional($exec).await?.map(QueryResult::$db)), )+
+                }
+            }
             async fn query_all(&self,stmt:Statement)->Result<Vec<QueryResult>,DbErr>{
                 match *self { $( #[cfg(feature=$feature)] Self::$db(ref $conn)=>Ok(bound_query!(stmt,$db).fetch_all($exec).await?.into_iter().map(QueryResult::$db).collect()), )+ }
             }

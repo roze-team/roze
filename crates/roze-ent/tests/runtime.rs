@@ -156,3 +156,43 @@ async fn batches_are_atomic_and_respect_visibility() -> Result<(), DbErr> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn single_row_reads_stop_at_first_result_and_release_connection() -> Result<(), DbErr> {
+    let db = DatabaseConnection::connect(
+        "sqlite::memory:",
+        PoolOptions {
+            max: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let tx = db.begin().await?;
+    {
+        let conn = &tx;
+        // Evaluating the second row would cause SQLite integer overflow.
+        let row = conn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT ? AS id UNION ALL SELECT abs(-9223372036854775808)",
+                [7_i64.into()],
+            ))
+            .await?
+            .unwrap();
+        assert_eq!(row.try_get::<i64>("id")?, 7);
+        assert!(conn
+            .query_one(Statement::new(DbBackend::Sqlite, "SELECT 1 WHERE FALSE"))
+            .await?
+            .is_none());
+    }
+    tx.rollback().await?;
+    let row = db
+        .query_one(Statement::new(
+            DbBackend::Sqlite,
+            "SELECT 3 AS id UNION ALL SELECT 4",
+        ))
+        .await?
+        .unwrap();
+    assert_eq!(row.try_get::<i64>("id")?, 3);
+    Ok(())
+}
