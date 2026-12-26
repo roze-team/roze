@@ -709,50 +709,59 @@ async fn benchmark(cache: &roze_cache::RedisCache, url: &str) -> anyhow::Result<
                 let mut latencies = Vec::with_capacity(500);
                 for _ in 0..500 {
                     let t = Instant::now();
-                    let mut revision = String::new();
-                    let ready = if fast && cache.is_cluster() {
-                        revision = cache
-                            .model_revision(|| async {
-                                checks.fetch_add(1, Ordering::Relaxed);
-                                q.cluster_revision(&db).await
-                            })
-                            .await?;
-                        true
-                    } else if fast {
-                        cache
-                            .model_cache_ready(|| async {
-                                checks.fetch_add(1, Ordering::Relaxed);
-                                q.read_guard(&db).await
-                            })
-                            .await?
-                    } else {
-                        checks.fetch_add(1, Ordering::Relaxed);
-                        !q.pending(&db).await?
+                    let read = || async {
+                        let mut revision = String::new();
+                        let ready = if fast && cache.is_cluster() {
+                            revision = cache
+                                .model_revision(|| async {
+                                    checks.fetch_add(1, Ordering::Relaxed);
+                                    q.cluster_revision(&db).await
+                                })
+                                .await?;
+                            true
+                        } else if fast {
+                            cache
+                                .model_cache_ready(|| async {
+                                    checks.fetch_add(1, Ordering::Relaxed);
+                                    q.read_guard(&db).await
+                                })
+                                .await?
+                        } else {
+                            checks.fetch_add(1, Ordering::Relaxed);
+                            !q.pending(&db).await?
+                        };
+                        if ready {
+                            let result = cache
+                                .get_or_set_model_option::<i64, _, _>(
+                                    key,
+                                    None,
+                                    None,
+                                    &revision,
+                                    || async {
+                                        fallback.fetch_add(1, Ordering::Relaxed);
+                                        db.query_one(Statement::new(
+                                            db.get_database_backend(),
+                                            "SELECT 17",
+                                        ))
+                                        .await?;
+                                        Ok(Some(17))
+                                    },
+                                )
+                                .await?;
+                            return Ok::<_, anyhow::Error>(result);
+                        } else {
+                            fallback.fetch_add(1, Ordering::Relaxed);
+                            db.query_one(Statement::new(db.get_database_backend(), "SELECT 17"))
+                                .await?;
+                        }
+                        Ok(Some(17))
                     };
-                    if ready {
-                        let result = cache
-                            .get_or_set_model_option::<i64, _, _>(
-                                key,
-                                None,
-                                None,
-                                &revision,
-                                || async {
-                                    fallback.fetch_add(1, Ordering::Relaxed);
-                                    db.query_one(Statement::new(
-                                        db.get_database_backend(),
-                                        "SELECT 17",
-                                    ))
-                                    .await?;
-                                    Ok(Some(17))
-                                },
-                            )
-                            .await?;
-                        assert_eq!(result, Some(17));
+                    let result = if fast && cache.is_cluster() {
+                        cache.cluster_model_read(key, read).await?
                     } else {
-                        fallback.fetch_add(1, Ordering::Relaxed);
-                        db.query_one(Statement::new(db.get_database_backend(), "SELECT 17"))
-                            .await?;
-                    }
+                        read().await?
+                    };
+                    assert_eq!(result, Some(17));
                     latencies.push(t.elapsed().as_micros());
                 }
                 Ok::<_, anyhow::Error>(latencies)

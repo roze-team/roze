@@ -72,6 +72,25 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
             let old = queue.cluster_revision(&ctx.db).await?;
             let previous = users.find_by_id(77).await?.unwrap();
             let delayed = roze_cache::model_cache_key("ent_test_users", "name", "fault");
+            // Hold a completed old lookup open across the other cluster's
+            // commit. A later caller must not inherit this result.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let held = cache.cluster_model_read(&row, || async {
+                let rev = cache
+                    .model_revision(|| queue.cluster_revision(&ctx.db))
+                    .await?;
+                let answer = cache
+                    .get_or_set_model_option::<UserModel, _, _>(&row, None, None, &rev, || async {
+                        anyhow::bail!("missing warm row")
+                    })
+                    .await?;
+                started.send(()).unwrap();
+                wait.await?;
+                Ok(answer)
+            });
+            tokio::pin!(held);
+            tokio::select! { biased; result=&mut held=>{result?;anyhow::bail!("early release")}, _=ready=>{} }
             let late = cache
                 .get_or_set_model_option(&delayed, None, None, &old, || async {
                     peer.model()
@@ -102,7 +121,13 @@ pub async fn fault(ctx: &svc::ServiceContext, mode: &str) -> anyhow::Result<()> 
             for k in [&row, &missing, &delayed] {
                 assert!(cache.get_json::<serde_json::Value>(k).await?.is_some());
             }
-            assert_eq!(users.find_by_id(77).await?.unwrap().score, Some(2));
+            let later = users.find_by_id(77);
+            tokio::pin!(later);
+            tokio::select! {biased; answer=&mut later=>{answer?;anyhow::bail!("reader bypassed active batch")},_=tokio::task::yield_now()=>{}}
+            release.send(()).unwrap();
+            let (past, current) = tokio::join!(held, later);
+            assert_eq!(past?.unwrap().score, Some(1));
+            assert_eq!(current?.unwrap().score, Some(2));
             assert_eq!(users.find_by_id(78).await?.unwrap().score, Some(4));
             assert_eq!(
                 users.find_by_name("fault".into()).await?.unwrap().score,
@@ -282,6 +307,7 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
         peer.model().user().find_by_id(id).await?.unwrap().score,
         Some(0)
     );
+    let before = svc::read_counts();
     let completed = Arc::new(AtomicI32::new(0));
     let barrier = Arc::new(tokio::sync::Barrier::new(readers + writers));
     let mut tasks = tokio::task::JoinSet::new();
@@ -334,6 +360,12 @@ pub async fn mixed(url: &str) -> anyhow::Result<()> {
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
+    let after = svc::read_counts();
+    println!(
+        "cluster probes={} loads={}",
+        after.0 - before.0,
+        after.1 - before.1
+    );
     reads.sort_unstable();
     writes.sort_unstable();
     let p95 = |v: &[u128]| v[v.len() * 95 / 100];

@@ -186,8 +186,17 @@ tags cannot satisfy a read that starts after a SQL commit. A write makes
 unrelated entries in that namespace cold too. Successful autocommit writes
 rotate the revision separately, so use transactions for crash safety.
 
-Concurrent readers batch revision queries. Membership closes before the
-SQL statement starts. A lone reader needs a primary query on every hit.
+Concurrent cluster readers on one cache instance share the entire lookup
+for a given model key and result type, including the revision query,
+Redis access and any primary fill. While one lookup runs, the next group
+can form. A group closes **before** its SQL query begins. Requests arriving
+after that point cannot receive the earlier result, even when its Redis
+operation is still in flight. Errors are never memoized and cancellation
+allows another waiting caller to run its own lookup. Different keys can
+share only the revision check under the same admission rule.
+
+There is no local TTL for revisions. A lone reader needs a primary query
+on every hit. This preserves the SQL fence during a Redis partition.
 If the authority is unavailable the read must wait or fail. Keep one
 authoritative SQL primary and one Redis topology per namespace and give
 each shard an independent cache instance. Keep reserved `!` rows on all
@@ -205,10 +214,14 @@ On isolated test instances set `ROZECTL_ENT_MIXED_BENCH=1` for eight readers
 and two writers (4,000 reads and 200 transactions). The fixture checks
 each read against writes acknowledged before that read began.
 Add `ROZECTL_ENT_HEAVY=1` for 32 readers and eight writers (16,000 reads
-and 800 transactions). Use `ROZECTL_ENT_FAULT=split` with a cluster and
+and 800 transactions). The fixture counts revision probes and read-through
+loader invocations during the measured interval. These count callbacks,
+excluding warmup, final assertions and writer SQL. Use `ROZECTL_ENT_FAULT=split` with a cluster and
 `ROZECTL_SPLIT_SEEDS` pointing at another independent writable test
 cluster. This models two divergent views of the same keys and exercises
-both directions without changing the cluster election policy.
+both directions without changing the cluster election policy. It also holds
+an old read across a commit on the other cluster and checks a later caller
+on the same cache instance independently.
 
 For fault injection use a fresh `ROZECTL_CHILD_NAMESPACE={test}:run-id`.
 With `ROZECTL_ENT_FAULT=pause`, wait for `READY pause`, issue

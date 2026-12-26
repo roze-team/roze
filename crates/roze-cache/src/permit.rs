@@ -72,41 +72,78 @@ impl PrimaryReads {
     }
 }
 
+// One cohort may collect requests while the previous query runs. Waiters
+// share the completed result directly instead of taking turns on a mutex.
 #[derive(Debug)]
 pub(crate) struct ReadBatch<T> {
-    next: std::sync::atomic::AtomicU64,
-    result: tokio::sync::Mutex<(u64, Option<T>)>,
+    collecting: Mutex<Weak<tokio::sync::OnceCell<T>>>,
+    running: tokio::sync::Mutex<()>,
 }
 
 impl<T> Default for ReadBatch<T> {
     fn default() -> Self {
         Self {
-            next: Default::default(),
-            result: Default::default(),
+            collecting: Default::default(),
+            running: Default::default(),
         }
     }
 }
+
 impl<T: Clone> ReadBatch<T> {
     async fn sample<F, Fut>(&self, read: F) -> anyhow::Result<T>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
-        use std::sync::atomic::Ordering::SeqCst;
-        let ticket = self.next.fetch_add(1, SeqCst);
-        let mut state = self.result.lock().await;
-        if ticket >= state.0 {
-            // Freeze membership BEFORE starting the query. Late readers must
-            // never join a snapshot taken before an acknowledged commit.
-            let end = self.next.load(SeqCst);
-            let value = read().await?;
-            *state = (end, Some(value));
-        }
-        Ok(state.1.as_ref().expect("completed SQL sample").clone())
+        let cohort = {
+            let mut slot = self.collecting.lock().unwrap_or_else(|e| e.into_inner());
+            slot.upgrade().unwrap_or_else(|| {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                *slot = Arc::downgrade(&cell);
+                cell
+            })
+        };
+        let value = cohort
+            .get_or_try_init(|| async {
+                let _guard = self.running.lock().await;
+                {
+                    // Close admission BEFORE polling SQL. A cancelled initializer
+                    // can be retried, but must never detach a newer cohort.
+                    let mut slot = self.collecting.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.ptr_eq(&Arc::downgrade(&cohort)) {
+                        *slot = Weak::new();
+                    }
+                }
+                read().await
+            })
+            .await?;
+        Ok(value.clone())
     }
 }
 
+#[derive(Clone)]
+struct ClusterResult<T>(Option<T>);
+
 impl RedisCache {
+    /// Combine the entire revision check, lookup and possible fill. Keep
+    /// primary-only fallbacks in a different type domain, even for one key.
+    pub async fn cluster_model_read<T, F, Fut>(
+        &self,
+        key: &str,
+        read: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<T>>>,
+    {
+        let batch = self.primary_reads.batch::<ClusterResult<T>>(key);
+        Ok(batch
+            .sample(|| async { read().await.map(ClusterResult) })
+            .await?
+            .0)
+    }
+
     pub async fn model_primary<T, F, Fut>(&self, key: &str, read: F) -> anyhow::Result<Option<T>>
     where
         T: Clone + Send + Sync + 'static,
@@ -153,6 +190,20 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop((a, b, other));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_closes_the_old_cohort_without_losing_the_next_one() {
+        let batch = ReadBatch::<u64>::default();
+        let mut first = Box::pin(batch.sample(|| std::future::pending()));
+        tokio::select! {biased; _=&mut first=>panic!(),_=tokio::task::yield_now()=>{}}
+        let mut second = Box::pin(batch.sample(|| async { Ok(2) }));
+        tokio::select! {biased; _=&mut second=>panic!(),_=tokio::task::yield_now()=>{}}
+        drop(first);
+        let third = batch.sample(|| async { anyhow::bail!("duplicate query") });
+        let (c, b) = tokio::join!(biased;third,second);
+        assert_eq!((b.unwrap(), c.unwrap()), (2, 2));
+        assert_eq!(batch.sample(|| async { Ok(3) }).await.unwrap(), 3);
     }
 
     #[tokio::test]

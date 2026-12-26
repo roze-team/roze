@@ -70,12 +70,16 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                         anyhow::ensure!(Model::TENANT.is_none()||self.tenant.as_ref().is_some_and(|t|!t.is_null()),"tenant scope required");
                         if roze_cache::mixed_deployment() {{return self.{method}_primary(value).await;}}
                         let key=roze_cache::model_read_key(&self.cache_key({field:?},&value));
-                        let revision=if cache.is_cluster(){{
-                            cache.model_revision(||async{{roze_ent::CacheOutbox::new(&cache.key("")).cluster_revision(ctx.write_db()?).await}}).await?
-                        }} else if !cache.model_cache_ready(||async{{roze_ent::CacheOutbox::new(&cache.key("")).read_guard(ctx.write_db()?).await}}).await? {{
+                        if cache.is_cluster(){{
+                            return cache.cluster_model_read(&key,||async{{
+                                let revision=cache.model_revision(||async{{roze_ent::CacheOutbox::new(&cache.key("")).cluster_revision(ctx.write_db()?).await}}).await?;
+                                cache.get_or_set_model_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),&revision,||self.{method}_primary(value)).await
+                            }}).await;
+                        }}
+                        if !cache.model_cache_ready(||async{{roze_ent::CacheOutbox::new(&cache.key("")).read_guard(ctx.write_db()?).await}}).await? {{
                             return cache.model_primary(&key,||self.{method}_primary(value)).await;
-                        }}else{{String::new()}};
-                        return cache.get_or_set_model_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),&revision,||self.{method}_primary(value)).await;
+                        }}
+                        return cache.get_or_set_model_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),"",||self.{method}_primary(value)).await;
                     }}
                 }}
             "#

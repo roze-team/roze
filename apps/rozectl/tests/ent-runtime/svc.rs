@@ -1,6 +1,17 @@
 use roze_ent::DatabaseConnection;
 use std::{collections::BTreeMap, future::Future, sync::Mutex, time::Duration};
 
+use std::sync::atomic::{AtomicUsize, Ordering as CountOrdering};
+static REVISIONS: AtomicUsize = AtomicUsize::new(0);
+static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn read_counts() -> (usize, usize) {
+    (
+        REVISIONS.load(CountOrdering::Relaxed),
+        LOADS.load(CountOrdering::Relaxed),
+    )
+}
+
 pub struct ServiceContext {
     pub db: DatabaseConnection,
     pub cache: Option<TestCache>,
@@ -36,6 +47,22 @@ impl TestCache {
             read().await
         }
     }
+    pub async fn cluster_model_read<T, F, Fut>(
+        &self,
+        key: &str,
+        read: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<T>>>,
+    {
+        self.live
+            .as_ref()
+            .unwrap()
+            .cluster_model_read(key, read)
+            .await
+    }
     pub fn is_cluster(&self) -> bool {
         self.live.as_ref().is_some_and(|c| c.is_cluster())
     }
@@ -44,7 +71,14 @@ impl TestCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<String>>,
     {
-        self.live.as_ref().unwrap().model_revision(read).await
+        self.live
+            .as_ref()
+            .unwrap()
+            .model_revision(|| {
+                REVISIONS.fetch_add(1, CountOrdering::Relaxed);
+                read()
+            })
+            .await
     }
     pub async fn prepare_model_queue<F, Fut>(&self, prepare: F) -> anyhow::Result<()>
     where
@@ -301,7 +335,10 @@ impl TestCache {
         if let Some(cache) = &self.live {
             self.keys.lock().unwrap().insert(key.to_owned());
             return cache
-                .get_or_set_model_option(key, ttl, negative, revision, load)
+                .get_or_set_model_option(key, ttl, negative, revision, || {
+                    LOADS.fetch_add(1, CountOrdering::Relaxed);
+                    load()
+                })
                 .await;
         }
         if let Some(v) = self.rows.lock().unwrap().get(key) {
