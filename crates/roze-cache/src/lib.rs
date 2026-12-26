@@ -81,6 +81,37 @@ pub struct InvalidationPlan {
     keys: BTreeSet<String>,
 }
 
+/// During a rolling upgrade, legacy writers may only DEL the payload.
+/// A reader cannot distinguish that from an ordinary cache miss.
+pub fn mixed_deployment() -> bool {
+    std::env::var_os("ROZE_ENT_CACHE_MIXED").is_some_and(|v| v != "0" && v != "false")
+}
+
+/// Optional fresh key space after retiring payload-only writers. Keep
+/// model_cache_key stable so external callers can still address v1.
+pub fn model_read_key(legacy: &str) -> String {
+    match std::env::var("ROZE_ENT_CACHE_EPOCH") {
+        Ok(epoch) if !epoch.is_empty() => {
+            format!("model:epoch:{}:{legacy}", escape_cache_segment(&epoch))
+        }
+        _ => legacy.to_owned(),
+    }
+}
+
+pub fn model_invalidation_keys(legacy: String) -> impl Iterator<Item = String> {
+    let current = model_read_key(&legacy);
+    let extra = (current != legacy).then_some(current);
+    std::iter::once(legacy).chain(extra)
+}
+
+impl FromIterator<String> for InvalidationPlan {
+    fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
+        Self {
+            keys: iter.into_iter().collect(),
+        }
+    }
+}
+
 impl InvalidationPlan {
     pub fn new() -> Self {
         Self::default()
@@ -92,7 +123,9 @@ impl InvalidationPlan {
     }
 
     pub fn model(mut self, prefix: &str, field: &str, value: impl std::fmt::Display) -> Self {
-        self.keys.insert(model_cache_key(prefix, field, value));
+        self.keys.extend(model_invalidation_keys(model_cache_key(
+            prefix, field, value,
+        )));
         self
     }
 

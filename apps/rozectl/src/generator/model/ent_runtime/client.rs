@@ -25,14 +25,55 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
             }}"#
         )?;
     }
-    let flush = if models.iter().any(|m| m.cache) {
-        "if let Some(cache)=self.ctx.cache.as_ref(){
-            let mut plan=roze_cache::InvalidationPlan::new();
+    let (prepare, commit, recovery) = if models.iter().any(|m| m.cache) {
+        (
+            r#"let outbox=if let Some(cache)=self.ctx.cache.as_ref(){
+                let queue=roze_ent::CacheOutbox::new(&cache.key(""));
+                queue.pending(db).await?;
+                Some((cache,queue))
+            }else{None};"#,
+            r#"let mut plan=roze_cache::InvalidationPlan::new();
             for key in pending.into_inner().unwrap_or_else(|e|e.into_inner()) {plan=plan.key(key)}
-            roze_cache::invalidate_after_commit(&plan, || cache.invalidate(&plan)).await?;
-        }"
+            let delivery=match outbox {
+                Some((cache,queue)) if !plan.is_empty()=>{
+                    let receipt=queue.enqueue(&tx,plan.keys()).await?;
+                    Some((cache,queue,receipt))
+                }
+                _=>None,
+            };
+            tx.commit().await?;
+            if let Some((cache,queue,receipt))=delivery {
+                roze_cache::invalidate_after_commit(&plan, || async {
+                    let count=cache.invalidate(&plan).await?;
+                    queue.acknowledge(db,&receipt).await?;
+                    Ok(count)
+                }).await?;
+            }"#,
+            r#"pub async fn start_cache_recovery(db:&roze_ent::DatabaseConnection,cache:&roze_cache::RedisCache)->anyhow::Result<roze_ent::CacheRecovery>{
+                let queue=roze_ent::CacheOutbox::new(&cache.key(""));
+                let cache=cache.clone();
+                queue.start(db.clone(), move |keys|{
+                    let cache=cache.clone();
+                    async move{
+                        cache.invalidate(&keys.into_iter().collect()).await?;
+                        Ok(())
+                    }
+                }).await
+            }
+            pub async fn recover_cache(&self)->anyhow::Result<usize>{
+                anyhow::ensure!(self.tx.is_none(),"cannot recover cache inside a transaction");
+                let Some(cache)=self.ctx.cache.as_ref() else{return Ok(0)};
+                let db=self.ctx.write_db()?;
+                let queue=roze_ent::CacheOutbox::new(&cache.key(""));
+                if !queue.pending(db).await? {return Ok(0)}
+                queue.replay(db,|keys|async move{
+                    cache.invalidate(&keys.into_iter().collect()).await?;
+                    Ok(())
+                }).await
+            }"#,
+        )
     } else {
-        ""
+        ("", "tx.commit().await?;", "")
     };
     let bound="F: for<'tx> FnOnce(TransactionModelClient<'tx>)->std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<T>>+Send+'tx>>+Send,T:Send";
     let shard = if sharded {
@@ -56,19 +97,20 @@ pub(super) fn render(models: &[ModelSpec], sharded: bool) -> anyhow::Result<Stri
         impl<'a> ModelClient<'a>{{
             pub fn new(ctx:&'a ServiceContext)->Self{{Self{{ctx,tx:None,{init}}}}}
             {methods}
+            {recovery}
             {shard}
             pub async fn transaction<F,T>(&self,f:F)->anyhow::Result<T> where {bound}{{
                 self.transaction_on(self.ctx.write_db()?,f).await
             }}
             async fn transaction_on<F,T>(&self,db:&roze_ent::DatabaseConnection,f:F)->anyhow::Result<T> where {bound}{{
                 anyhow::ensure!(self.tx.is_none(),"nested model transaction");
+                {prepare}
                 let tx=db.begin().await?;
                 let pending=Pending::default();
                 let client=ModelClient{{ctx:self.ctx,tx:Some((&tx,&pending)),{copy}}};
                 match f(client).await{{
                     Ok(value)=>{{
-                        tx.commit().await?;
-                        {flush}
+                        {commit}
                         Ok(value)
                     }}
                     Err(error)=>{{tx.rollback().await?;Err(error)}}

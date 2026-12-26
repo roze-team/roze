@@ -10,3 +10,6 @@ pub use chrono::{DateTime as Timestamp, NaiveDateTime as DateTime, Utc};
 pub type DateTimeUtc = Timestamp<Utc>;
 mod graph;
 pub use graph::Relation;
+
+mod cache_outbox;
+pub use cache_outbox::{CacheOutbox, CacheReceipt, CacheRecovery};

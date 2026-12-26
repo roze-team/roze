@@ -60,7 +60,7 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
         if cacheable {
             writeln!(
                 invalidate,
-                "keys.insert(self.cache_key({field:?},&row.{ident}));"
+                "keys.extend(roze_cache::model_invalidation_keys(self.cache_key({field:?},&row.{ident})));"
             )?;
             writeln!(
                 out,
@@ -68,7 +68,10 @@ pub(super) fn render(out: &mut String, spec: &ModelSpec, with_ctx: bool) -> anyh
                 if let Source::Context(ctx)=self.source{{
                     if let Some(cache)=ctx.cache.as_ref(){{
                         anyhow::ensure!(Model::TENANT.is_none()||self.tenant.as_ref().is_some_and(|t|!t.is_null()),"tenant scope required");
-                        let key=self.cache_key({field:?},&value);
+                        if roze_cache::mixed_deployment() || roze_ent::CacheOutbox::new(&cache.key("")).pending(ctx.write_db()?).await? {{
+                            return self.{method}_primary(value).await;
+                        }}
+                        let key=roze_cache::model_read_key(&self.cache_key({field:?},&value));
                         return cache.get_or_set_json_option(&key,Some(std::time::Duration::from_secs({ttl})),Some(std::time::Duration::from_secs({negative})),||self.{method}_primary(value)).await;
                     }}
                 }}

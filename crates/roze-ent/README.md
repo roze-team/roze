@@ -101,16 +101,66 @@ use a separate binary key in the same hash slot for up to 30 seconds.
 The owner alone may publish. After two seconds of contention a reader may
 load directly without populating Redis. Allow EVAL, GET, SET and DEL on
 both payload and reservation keys (binary prefix `\xffroze:fill:`).
-Upgrade invalidating writers together or isolate namespaces during rollout.
-Old writers deleting only the payload cannot cancel a new reservation.
 
-After SQL commit, generated transaction clients attempt cache invalidation
-up to three times with a two-second timeout per attempt. On failure, downcast
-the error to `roze_cache::PostCommitInvalidationError` and retry only
-`cache.invalidate(error.plan())`. Replaying the transaction can duplicate
-writes. Clones of that RedisCache retry pending keys on subsequent model reads
-and bypass stale entries if cleanup fails. Pending keys are process-local.
-Cross-process recovery after a crash requires durable application-level retry.
+
+## Durable invalidation and rolling upgrades
+
+Regenerate cache-enabled models together with the runtime. Use model client
+transactions for durable delivery. Autocommit repository writes, raw SQL
+and transactions on a connection without a service cache do not enqueue.
+The outbox stores cache keys, including unique lookup values. Restrict access
+as you would for application data.
+
+1. Provision [MySQL](migrations/cache_outbox.mysql.sql) or
+   [PostgreSQL and SQLite](migrations/cache_outbox.sql) on each primary.
+   Without pre-provisioning, first use creates the table outside the business
+   transaction. A pre-provisioned runtime needs SELECT, INSERT and DELETE.
+   Use a distinct, stable Redis namespace per physical cache sharing a database
+   (at most 256 UTF-8 bytes including the separator).
+2. Start recovery on **each primary** when constructing the service. Retain
+   the handles in the service context. Dropping the last clone stops a worker.
+
+```rust
+let mut recovery = Vec::new();
+for db in database_runtime.primaries() {
+    recovery.push(model::ModelClient::start_cache_recovery(db, &cache).await?);
+}
+```
+
+The business transaction appends an immutable deletion plan before commit.
+Rollback discards both. After commit the client tries deletion and acknowledgement
+up to three times with a two-second timeout per attempt. An error downcastable to
+`roze_cache::PostCommitInvalidationError` means SQL already committed. Never
+repeat the mutation. Recovery runs immediately at startup and polls every
+two seconds, processing up to 32 plans per page. Call
+`ctx.model().recover_cache().await?` for a manual page on a direct primary.
+Deletion is idempotent. Concurrent workers and interrupted acknowledgements
+can repeat a deletion. A receipt only removes its own event.
+
+Every generated cache lookup checks the primary for outstanding work with
+one indexed probe. While a plan is pending, reads in that namespace use the
+primary and skip fills. Monitor the table for persistent backlog. Keep the
+old workers and database table until all plans are acknowledged on rollback.
+
+### Mixed versions
+
+Payload-only DEL from an older binary cannot fence a newer fill. Older
+binaries also cannot see SQL invalidation plans. For strict consistency route
+cache-sensitive traffic to upgraded instances or disable legacy caches.
+Use the following sequence on upgraded instances sharing the same namespace.
+
+1. Set `ROZE_ENT_CACHE_MIXED=1` during overlap. Generated reads use the
+   primary. Writes still invalidate the old keys.
+2. Drain old writers and in-flight requests. While bypass is still enabled,
+   set the same fresh `ROZE_ENT_CACHE_EPOCH` on **all** upgraded processes.
+   Writes now invalidate both legacy and epoch keys. Drain outstanding plans.
+3. Unset `ROZE_ENT_CACHE_MIXED` and keep the epoch stable. New fills use the
+   fresh key space even if a legacy fill published late. Before downgrading,
+   re-enable bypass and drain writes. Never reuse a retired epoch.
+
+With no epoch the existing v1 key format remains the default.
+
+## Graph reads
 
 Graph loaders propagate primary reads to target and join repositories.
 Pass repositories from the same transaction throughout a traversal. Custom

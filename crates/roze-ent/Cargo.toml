@@ -12,6 +12,8 @@ postgres = ["sqlx/postgres"]
 sqlite = ["sqlx/sqlite"]
 
 [dependencies]
+anyhow.workspace = true
+uuid.workspace = true
 roze-ent-derive = { path = "../roze-ent-derive" }
 sqlx = { workspace = true, features = ["chrono", "rust_decimal", "json"] }
 tokio.workspace = true

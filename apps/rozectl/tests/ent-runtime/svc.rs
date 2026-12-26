@@ -16,7 +16,7 @@ impl ServiceContext {
 
 #[derive(Default)]
 pub struct TestCache {
-    live: Option<roze_cache::RedisCache>,
+    pub live: Option<roze_cache::RedisCache>,
     peer: Option<roze_cache::RedisCache>,
     failures: std::sync::atomic::AtomicUsize,
     keys: Mutex<std::collections::BTreeSet<String>>,
@@ -24,6 +24,11 @@ pub struct TestCache {
     pub removed: Mutex<Vec<String>>,
 }
 impl TestCache {
+    pub fn key(&self, key: &str) -> String {
+        self.live
+            .as_ref()
+            .map_or_else(|| format!("memory:{key}"), |c| c.key(key))
+    }
     pub async fn connect() -> anyhow::Result<Self> {
         let cluster_urls: Vec<_> = std::env::var("ROZECTL_TEST_REDIS_CLUSTER_URLS")
             .unwrap_or_default()
@@ -49,7 +54,7 @@ impl TestCache {
         let config = roze_cache::CacheConfig {
             url,
             cluster_urls,
-            namespace,
+            namespace: std::env::var("ROZECTL_CHILD_NAMESPACE").unwrap_or(namespace),
             default_ttl_secs: 120,
         };
         let cache = roze_cache::RedisCache::connect(&config).await?;
@@ -256,6 +261,9 @@ impl TestCache {
     }
     pub async fn invalidate(&self, plan: &roze_cache::InvalidationPlan) -> anyhow::Result<usize> {
         use std::sync::atomic::Ordering;
+        if std::env::var("ROZECTL_CACHE_CHILD").as_deref() == Ok("commit") {
+            std::process::exit(86);
+        }
         if self
             .failures
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))

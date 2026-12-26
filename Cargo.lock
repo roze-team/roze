@@ -4243,6 +4243,7 @@ dependencies = [
 name = "roze-ent"
 version = "1.0.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "chrono",
  "log",
@@ -4252,6 +4253,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

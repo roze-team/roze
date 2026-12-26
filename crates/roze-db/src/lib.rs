@@ -356,6 +356,14 @@ pub enum DatabaseRuntime {
 }
 
 impl DatabaseRuntime {
+    /// All primary pools, including shards that have not yet received traffic.
+    pub fn primaries(&self) -> Vec<&DatabaseConnection> {
+        match self {
+            Self::Direct(db) => vec![db.write()],
+            Self::Sharded(db) => db.shards.values().map(DatabaseConnections::write).collect(),
+        }
+    }
+
     pub fn direct(&self) -> Option<&DatabaseConnections> {
         match self {
             Self::Direct(connections) => Some(connections),

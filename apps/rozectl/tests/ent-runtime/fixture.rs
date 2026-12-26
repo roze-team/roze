@@ -109,6 +109,114 @@ async fn main() -> anyhow::Result<()> {
     let hooks = Hooks(AtomicUsize::new(0));
     let client = ctx.model().use_user_mutation_hooks(&hooks);
     let users = client.user();
+    let queue = roze_ent::CacheOutbox::new(&cache.key(""));
+    if let Some(redis) = &cache.live {
+        let key = roze_cache::model_cache_key("ent_test_users", "id", 777);
+        match std::env::var("ROZECTL_CACHE_CHILD").as_deref() {
+            Ok("commit") => {
+                ctx.db
+                    .execute_unprepared("INSERT INTO ent_test_users VALUES(777,'previous',1)")
+                    .await?;
+                assert_eq!(users.find_by_id(777).await?.unwrap().score, Some(1));
+                client
+                    .transaction(|tx| {
+                        Box::pin(async move {
+                            tx.user()
+                                .update_many()
+                                .where_(user::id_eq(777))
+                                .add_score(1)
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .await?;
+                anyhow::bail!("child should exit before Redis invalidation")
+            }
+            Ok("cutover") => {
+                let fresh = roze_cache::model_read_key(&key);
+                assert_ne!(fresh, key);
+                assert!(redis.get_json::<serde_json::Value>(&key).await?.is_some());
+                assert!(users.find_by_id(777).await?.is_none());
+                assert_eq!(
+                    redis.get_json::<serde_json::Value>(&fresh).await?,
+                    Some(serde_json::json!("Missing"))
+                );
+                client
+                    .transaction(|tx| {
+                        Box::pin(async move {
+                            tx.user()
+                                .insert_many(vec![UserModel {
+                                    id: 777,
+                                    name: "current".into(),
+                                    score: Some(3),
+                                }])
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .await?;
+                for k in [&fresh, &key] {
+                    assert!(redis.get_json::<serde_json::Value>(k).await?.is_none());
+                }
+                return Ok(());
+            }
+            Ok("mixed") => {
+                assert!(roze_cache::mixed_deployment());
+                // A legacy writer can refill stale data without checking our reservation.
+                assert!(!queue.pending(&ctx.db).await?);
+                assert!(redis.get_json::<serde_json::Value>(&key).await?.is_some());
+                assert!(users.find_by_id(777).await?.is_none());
+                assert!(redis.get_json::<serde_json::Value>(&key).await?.is_some());
+                return Ok(());
+            }
+            _ => {}
+        }
+        if backend != roze_ent::DbBackend::Sqlite {
+            let prefix = cache.key("");
+            let child = |phase: &str| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .env("ROZECTL_CACHE_CHILD", phase)
+                    .env(
+                        "ROZE_ENT_CACHE_EPOCH",
+                        if phase == "cutover" {
+                            "post:rollout"
+                        } else {
+                            ""
+                        },
+                    )
+                    .env("ROZECTL_CHILD_NAMESPACE", prefix.strip_suffix(':').unwrap())
+                    .env(
+                        "ROZE_ENT_CACHE_MIXED",
+                        if phase == "mixed" { "1" } else { "0" },
+                    )
+                    .status()
+                    .unwrap()
+                    .code()
+            };
+            assert_eq!(child("commit"), Some(86));
+            assert!(queue.pending(&ctx.db).await?);
+            let stale = redis.get_json::<serde_json::Value>(&key).await?.unwrap();
+            assert!(users.find_by_id(777).await?.is_none());
+            assert!(
+                !roze_ent::CacheOutbox::new(&format!("{prefix}other"))
+                    .pending(&ctx.db)
+                    .await?
+            );
+            let worker = ModelClient::start_cache_recovery(&ctx.db, redis).await?;
+            tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                while queue.pending(&ctx.db).await.unwrap() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+            drop(worker);
+            assert!(redis.get_json::<serde_json::Value>(&key).await?.is_none());
+            redis.set_json(&key, &stale, None).await?;
+            assert_eq!(child("mixed"), Some(0));
+            assert_eq!(child("cutover"), Some(0));
+            println!("post-commit process exit, restart and mixed deployment passed");
+        }
+    }
     let orders = client.order();
     let members = client.membership();
     let groups = client.group();
@@ -447,7 +555,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap();
     assert_eq!(users.find_by_id_primary(1).await?.unwrap().score, Some(9));
     assert!(!committed.plan().is_empty());
-    cache.invalidate(committed.plan()).await?;
+    assert!(queue.pending(&ctx.db).await?);
+    assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(9));
+    cache.fail_next(1);
+    assert!(client.recover_cache().await.is_err());
+    assert!(queue.pending(&ctx.db).await?);
+    assert_eq!(client.recover_cache().await?, 1);
+    assert_eq!(client.recover_cache().await?, 0);
+    assert!(!queue.pending(&ctx.db).await?);
     assert_eq!(users.find_by_id(1).await?.unwrap().score, Some(9));
     cache.verify_compatibility().await?;
     assert_eq!(users.delete_many_by_ids(vec![]).await?, 0);
