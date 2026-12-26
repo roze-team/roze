@@ -354,10 +354,34 @@ impl Context {
         self.auth().map(|auth| auth.roles).unwrap_or_default()
     }
 
-    pub fn permissions(&self) -> Vec<String> {
+    fn stored_permissions(&self) -> Vec<String> {
         self.metadata_value(PERMISSIONS_METADATA_KEY)
             .map(|value| split_context_list(&value))
             .unwrap_or_default()
+    }
+
+    pub fn permissions(&self) -> Vec<String> {
+        let grants = self.stored_permissions();
+        #[cfg(feature = "admin-permissions")]
+        let grants = self.effective_permissions(grants);
+        grants
+    }
+
+    // Keep synthetic grants out of stored metadata so that replacing the local
+    // identity does not carry the admin registry over to an ordinary user.
+    #[cfg(feature = "admin-permissions")]
+    fn effective_permissions(&self, mut grants: Vec<String>) -> Vec<String> {
+        if self.is_full_admin(&grants) {
+            grants.extend(
+                crate::admin_permissions::ADMIN_PERMISSIONS
+                    .iter()
+                    .copied()
+                    .map(String::from),
+            );
+            grants.sort();
+            grants.dedup();
+        }
+        grants
     }
 
     pub fn with_permissions<I, S>(&self, permissions: I) -> Self
@@ -373,12 +397,27 @@ impl Context {
         self.with_metadata(PERMISSIONS_METADATA_KEY, permissions.join(","))
     }
 
+    #[cfg(feature = "admin-permissions")]
+    fn is_full_admin(&self, permissions: &[String]) -> bool {
+        permissions.iter().any(|p| p == "*:*:*")
+            && self.auth().is_some_and(|auth| {
+                !auth.subject.trim().is_empty() && auth.roles.iter().any(|role| role == "admin")
+            })
+    }
+
+    /// Checks every required permission. With the admin-permissions feature,
+    /// only a verified admin identity with the full marker can match any named
+    /// permission. Authenticate callers before constructing the context.
     pub fn has_permissions<I, S>(&self, required: I) -> bool
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let permissions = self.permissions();
+        let permissions = self.stored_permissions();
+        #[cfg(feature = "admin-permissions")]
+        if self.is_full_admin(&permissions) {
+            return required.into_iter().all(|p| !p.as_ref().trim().is_empty());
+        }
         required
             .into_iter()
             .all(|permission| permissions.iter().any(|owned| owned == permission.as_ref()))
@@ -592,6 +631,13 @@ impl Context {
             headers.insert(IDEMPOTENCY_KEY_HEADER.to_string(), idempotency_key);
         }
         for (key, value) in self.metadata() {
+            #[cfg(feature = "admin-permissions")]
+            let value = if key == PERMISSIONS_METADATA_KEY {
+                self.effective_permissions(split_context_list(&value))
+                    .join(",")
+            } else {
+                value
+            };
             headers.insert(format!("{METADATA_HEADER_PREFIX}{key}"), value);
         }
         headers
@@ -1020,6 +1066,56 @@ impl Default for Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "admin-permissions"))]
+    #[test]
+    fn admin_marker_is_literal_by_default() {
+        let ctx = Context::background()
+            .with_auth(AuthContext {
+                subject: "1".into(),
+                roles: vec!["admin".into()],
+                tenant: None,
+            })
+            .with_permissions(["*:*:*"]);
+        assert!(!ctx.has_permissions(["platform:merchant:list"]));
+        let rpc = Context::from_propagation_headers(&ctx.propagation_headers());
+        assert_eq!(rpc.permissions(), ["*:*:*"]);
+    }
+
+    #[cfg(feature = "admin-permissions")]
+    #[test]
+    fn request_spans_preserve_parentage_and_admin_permissions() {
+        let trace = "0123456789abcdef0123456789abcdef";
+        let inbound_span = "0123456789abcdef";
+        let inbound = format!("00-{trace}-{inbound_span}-01");
+        let parent = roze_trace::remote_parent(&inbound, Some("test=kept")).unwrap();
+        let admin = Context::background()
+            .with_auth(AuthContext {
+                subject: "admin-test".into(),
+                roles: vec!["admin".into()],
+                tenant: None,
+            })
+            .with_permissions(["*:*:*"]);
+        let (http, http_span) = admin.start_request_span("http.request", Some(parent), false);
+        let headers = http.propagation_headers();
+        let parent = roze_trace::remote_parent(
+            &headers[TRACEPARENT_HEADER],
+            Some(&headers[TRACESTATE_HEADER]),
+        )
+        .unwrap();
+        let (rpc, rpc_span) = Context::from_propagation_headers(&headers).start_request_span(
+            "rpc.method",
+            Some(parent),
+            true,
+        );
+
+        assert_eq!(http_span.parent_span_id().as_deref(), Some(inbound_span));
+        assert_eq!(rpc_span.parent_span_id(), http.span_id());
+        assert_ne!(rpc.span_id(), http.span_id());
+        assert_eq!(rpc.trace_id(), trace);
+        assert_eq!(headers[TRACESTATE_HEADER], "test=kept");
+        assert!(rpc.has_permissions(["platform:merchant:list"]));
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestValue(u32);
